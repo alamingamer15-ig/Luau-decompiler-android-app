@@ -14,7 +14,6 @@ import android.text.Spannable;
 import android.text.SpannableString;
 import android.text.style.ForegroundColorSpan;
 import android.view.Gravity;
-import android.view.View;
 import android.view.Window;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -22,8 +21,6 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import java.io.ByteArrayOutputStream;
-import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.regex.Matcher;
@@ -224,7 +221,7 @@ public class MainActivity extends Activity {
 
         applyColor(styled,
                 "\\b(local|function|end|if|then|else|elseif|for|while|do|repeat|until|return|break|continue|and|or|not|in|nil|true|false)\\b",
-                Color.rgb(198,  K));
+                Color.rgb(198, 120, 221));
         applyColor(styled, "\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'",
                 Color.rgb(206, 145, 120));
         applyColor(styled, "\\b\\d+(?:\\.\\d+)?\\b",
@@ -234,8 +231,6 @@ public class MainActivity extends Activity {
 
         return styled;
     }
-
-    private static final int K = 160;
 
     private void applyColor(SpannableString text, String expression, int color) {
         Matcher matcher = Pattern.compile(expression).matcher(text);
