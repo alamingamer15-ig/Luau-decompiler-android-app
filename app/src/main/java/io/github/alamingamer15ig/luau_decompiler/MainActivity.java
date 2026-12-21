@@ -237,12 +237,16 @@ public class MainActivity extends Activity {
     private void showOutputViewer() {
         String content = decompiledOutput;
         if (content == null || content.isEmpty()) {
-            content = "-- No decompiled output yet.\n"
-                    + "-- The C++23 decompiler backend will populate this panel.";
+            content = "-- No decompiled output yet.\\n"
+                    + "-- Decompile a bytecode file first.";
         }
 
+        final String output = content;
+        final int pageSize = 12000;
+        final int totalPages = Math.max(1, (output.length() + pageSize - 1) / pageSize);
+        final int[] currentPage = {0};
+
         TextView codeView = new TextView(this);
-        codeView.setText(highlightLuau(content));
         codeView.setTextSize(13);
         codeView.setTextColor(TEXT);
         codeView.setTypeface(Typeface.MONOSPACE);
@@ -253,13 +257,69 @@ public class MainActivity extends Activity {
 
         ScrollView codeScroll = new ScrollView(this);
         codeScroll.setFillViewport(true);
-        codeScroll.addView(codeView);
+        codeScroll.addView(codeView, new ScrollView.LayoutParams(
+                ScrollView.LayoutParams.MATCH_PARENT,
+                ScrollView.LayoutParams.WRAP_CONTENT));
 
-        new AlertDialog.Builder(this)
+        TextView pageLabel = new TextView(this);
+        pageLabel.setTextColor(MUTED);
+        pageLabel.setTextSize(12);
+        pageLabel.setGravity(Gravity.CENTER);
+
+        Button previousButton = createButton("Previous");
+        Button nextButton = createButton("Next");
+
+        LinearLayout navigation = new LinearLayout(this);
+        navigation.setOrientation(LinearLayout.HORIZONTAL);
+        navigation.setGravity(Gravity.CENTER_VERTICAL);
+        navigation.setPadding(0, dp(8), 0, 0);
+        navigation.addView(previousButton, new LinearLayout.LayoutParams(
+                0, dp(44), 1));
+        navigation.addView(pageLabel, new LinearLayout.LayoutParams(
+                0, dp(44), 1));
+        navigation.addView(nextButton, new LinearLayout.LayoutParams(
+                0, dp(44), 1));
+
+        LinearLayout viewer = new LinearLayout(this);
+        viewer.setOrientation(LinearLayout.VERTICAL);
+        viewer.addView(codeScroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(360)));
+        viewer.addView(navigation);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("Decompiled output")
-                .setView(codeScroll)
+                .setView(viewer)
                 .setPositiveButton("Close", null)
-                .show();
+                .create();
+
+        Runnable renderPage = () -> {
+            int start = currentPage[0] * pageSize;
+            int finish = Math.min(output.length(), start + pageSize);
+            String page = output.substring(start, finish);
+
+            // Syntax highlighting is limited to one small page at a time.
+            codeView.setText(highlightLuau(page));
+            pageLabel.setText((currentPage[0] + 1) + " / " + totalPages);
+            previousButton.setEnabled(currentPage[0] > 0);
+            nextButton.setEnabled(currentPage[0] + 1 < totalPages);
+            codeScroll.scrollTo(0, 0);
+        };
+
+        previousButton.setOnClickListener(v -> {
+            if (currentPage[0] > 0) {
+                currentPage[0]--;
+                renderPage.run();
+            }
+        });
+        nextButton.setOnClickListener(v -> {
+            if (currentPage[0] + 1 < totalPages) {
+                currentPage[0]++;
+                renderPage.run();
+            }
+        });
+
+        renderPage.run();
+        dialog.show();
     }
 
     private SpannableString highlightLuau(String source) {
