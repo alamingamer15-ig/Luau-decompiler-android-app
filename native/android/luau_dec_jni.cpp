@@ -37,23 +37,14 @@ jstring run_jni(JNIEnv* env, jbyteArray bytecode, luau_dec::Mode mode) {
 
 } // namespace
 
-// Package: com.example.luaudec.LuauDecompiler
-// Adjust the package/class prefix below if you move the Kotlin/Java wrapper.
+// Java package: io.github.alamingamer15ig.luau_decompiler
+// Class: LuauDecompiler
 extern "C" {
 
 JNIEXPORT jstring JNICALL
-Java_com_example_luaudec_LuauDecompiler_decompile(JNIEnv* env, jobject /*thiz*/, jbyteArray bytecode) {
+Java_io_github_alamingamer15ig_luau_1decompiler_LuauDecompiler_decompile(
+        JNIEnv* env, jclass /*clazz*/, jbyteArray bytecode) {
     return run_jni(env, bytecode, luau_dec::Mode::Decompile);
-}
-
-JNIEXPORT jstring JNICALL
-Java_com_example_luaudec_LuauDecompiler_disassemble(JNIEnv* env, jobject /*thiz*/, jbyteArray bytecode) {
-    return run_jni(env, bytecode, luau_dec::Mode::Disassemble);
-}
-
-JNIEXPORT jstring JNICALL
-Java_com_example_luaudec_LuauDecompiler_dumpCfg(JNIEnv* env, jobject /*thiz*/, jbyteArray bytecode) {
-    return run_jni(env, bytecode, luau_dec::Mode::Cfg);
 }
 
 } // extern "C"
