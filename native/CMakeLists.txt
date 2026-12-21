@@ -13,6 +13,7 @@ set(LUAU_DEC_SOURCES
     src/decompiler.cpp
     src/engine.cpp
     src/c_api.cpp
+    src/naming.cpp
 )
 
 add_library(luau_dec STATIC ${LUAU_DEC_SOURCES})

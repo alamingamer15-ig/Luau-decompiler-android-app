@@ -1,4 +1,5 @@
 #include "luau_dec/decompiler.hpp"
+#include "luau_dec/naming.hpp"
 #include "luau_dec/ir.hpp"
 #include "luau_dec/printer.hpp"
 
@@ -1995,6 +1996,7 @@ std::shared_ptr<FuncBody> decompile_proto(
 
     auto fb = std::make_shared<FuncBody>();
     fb->has_vararg = (proto.is_vararg != 0);
+    fb->debug_name = proto.debug_name;
 
     DecompContext ctx{proto, upnames, {}, {}};
     for (const auto& lv : proto.locals) {
@@ -2054,6 +2056,7 @@ std::string flow_dot(const Proto& proto) {
 
 Block decompile_to_block(const Proto& proto, const DecompileOptions& /*opts*/) {
     auto fb = decompile_proto(proto, {});
+    apply_semantic_naming(fb->body);
     return std::move(fb->body);
 }
 

@@ -180,6 +180,7 @@ struct Expr {
 struct FuncBody {
     std::vector<std::string> params;
     bool has_vararg = false;
+    std::string debug_name;
     std::optional<std::string> vararg_name;
     Block body;
 };
