@@ -21,8 +21,12 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -42,6 +46,7 @@ public class MainActivity extends Activity {
 
     private TextView selectedFileView;
     private TextView outputStatusView;
+    private final ExecutorService decompileExecutor = Executors.newSingleThreadExecutor();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -185,7 +190,48 @@ public class MainActivity extends Activity {
             return;
         }
 
-        toast("C++23 decompiler backend is not connected yet.");
+        final Uri input = selectedFile;
+        outputStatusView.setText("Reading bytecode and decompiling...");
+        decompileExecutor.execute(() -> {
+            try {
+                byte[] bytecode;
+                try (InputStream stream = getContentResolver().openInputStream(input);
+                     ByteArrayOutputStream buffer = new ByteArrayOutputStream()) {
+                    if (stream == null) {
+                        throw new IllegalStateException("Unable to open selected file.");
+                    }
+                    byte[] chunk = new byte[8192];
+                    int count;
+                    while ((count = stream.read(chunk)) != -1) {
+                        buffer.write(chunk, 0, count);
+                    }
+                    bytecode = buffer.toByteArray();
+                }
+
+                if (bytecode.length == 0) {
+                    throw new IllegalArgumentException("The selected file is empty.");
+                }
+
+                String result = LuauDecompiler.decompile(bytecode);
+                runOnUiThread(() -> {
+                    decompiledOutput = result;
+                    outputStatusView.setText("Decompilation complete · "
+                            + bytecode.length + " bytes · "
+                            + result.length() + " characters");
+                    toast("Decompilation complete.");
+                });
+            } catch (Exception error) {
+                String message = error.getMessage();
+                if (message == null || message.isEmpty()) {
+                    message = error.getClass().getSimpleName();
+                }
+                final String errorMessage = message;
+                runOnUiThread(() -> {
+                    outputStatusView.setText("Decompilation failed: " + errorMessage);
+                    toast("Decompilation failed: " + errorMessage);
+                });
+            }
+        });
     }
 
     private void showOutputViewer() {
@@ -293,7 +339,7 @@ public class MainActivity extends Activity {
             selectedFile = uri;
             selectedFileName = getDisplayName(uri);
             selectedFileView.setText(selectedFileName);
-            outputStatusView.setText("Target selected. Ready when the decompiler backend is connected.");
+            outputStatusView.setText("Target selected. Ready to decompile.");
         } else if (requestCode == REQUEST_SAVE_FILE) {
             writeOutput(uri);
         }
