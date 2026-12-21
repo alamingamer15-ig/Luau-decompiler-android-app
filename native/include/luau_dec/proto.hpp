@@ -14,6 +14,8 @@ struct NilValue {};
 struct TableConstant {
     // Keys are indices into the proto's constant table (Luau DUPTABLE template).
     std::vector<uint32_t> keys;
+    // Optional parallel value constant indices (tag 8 LBC_CONSTANT_TABLE_WITH_CONSTANTS; -1 = nil/dynamic).
+    std::vector<int32_t> values;
 };
 
 struct VectorConstant {

@@ -342,9 +342,13 @@ ParseResult parse_luau_bytecode(std::span<const uint8_t> data) {
                     uint32_t keys = r.read_varint();
                     TableConstant tc;
                     tc.keys.reserve(keys);
+                    tc.values.reserve(keys);
                     for (uint32_t k = 0; k < keys && r.ok(); ++k) {
                         tc.keys.push_back(r.read_varint());
-                        (void)r.read_u32(); // constant value index or -1
+                        uint32_t raw_val = r.read_u32();
+                        int32_t val_idx = 0;
+                        std::memcpy(&val_idx, &raw_val, 4);
+                        tc.values.push_back(val_idx);
                     }
                     p.constants[j].value = std::move(tc);
                     break;

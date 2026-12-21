@@ -39,6 +39,33 @@ const char* ne_sym(bool has_aux, uint32_t aux) {
     return (has_aux && (aux >> 31) != 0) ? "~=" : "==";
 }
 
+
+const char* luau_builtin_name(uint32_t bfid) {
+    static constexpr const char* kBuiltins[] = {
+        "none", "assert",
+        "math.abs", "math.acos", "math.asin", "math.atan2", "math.atan", "math.ceil", "math.cosh", "math.cos",
+        "math.deg", "math.exp", "math.floor", "math.fmod", "math.frexp", "math.ldexp", "math.log10", "math.log",
+        "math.max", "math.min", "math.modf", "math.pow", "math.rad", "math.sinh", "math.sin", "math.sqrt",
+        "math.tanh", "math.tan",
+        "bit32.arshift", "bit32.band", "bit32.bnot", "bit32.bor", "bit32.bxor", "bit32.btest", "bit32.extract",
+        "bit32.lrotate", "bit32.lshift", "bit32.replace", "bit32.rrotate", "bit32.rshift",
+        "type", "string.byte", "string.char", "string.len", "typeof", "string.sub",
+        "math.clamp", "math.sign", "math.round",
+        "rawset", "rawget", "rawequal", "table.insert", "table.unpack", "vector",
+        "bit32.countlz", "bit32.countrz", "select", "rawlen",
+        "bit32.extractk", "getmetatable", "setmetatable", "tonumber", "tostring",
+        "bit32.byteswap",
+        "buffer.readi8", "buffer.readu8", "buffer.writeu8", "buffer.readi16", "buffer.readu16", "buffer.writeu16",
+        "buffer.readi32", "buffer.readu32", "buffer.writeu32", "buffer.readf32", "buffer.writef32",
+        "buffer.readf64", "buffer.writef64",
+        "vector.magnitude", "vector.normalize", "vector.cross", "vector.dot", "vector.floor", "vector.ceil",
+        "vector.abs", "vector.sign", "vector.clamp", "vector.min", "vector.max",
+        "math.lerp", "vector.lerp",
+    };
+    constexpr uint32_t N = sizeof(kBuiltins) / sizeof(kBuiltins[0]);
+    return bfid < N ? kBuiltins[bfid] : "builtin";
+}
+
 std::string fmt_k(const Proto& f, uint32_t idx) {
     if (idx < f.constants.size()) return f.constants[idx].to_string();
     return "K" + std::to_string(idx);
@@ -223,6 +250,27 @@ void disassemble_luau(const Proto& f, const std::string& name, std::ostream& out
             case 79: case 80: // JUMPXEQKN, JUMPXEQKS
                 note << "if R" << a << " " << ne_sym(has_aux, aux) << " " << fmt_k(f, aux & 0xFFFFFFu)
                      << " then goto " << target;
+                break;
+            case 60: // FASTCALL3
+                note << "fastcall " << luau_builtin_name(a) << "(R" << b << ", R" << (aux & 0xFFu)
+                     << ", R" << ((aux >> 8) & 0xFFu) << "); else goto " << (pc + 2 + c);
+                break;
+            case 68: // FASTCALL
+                note << "fastcall " << luau_builtin_name(a) << "; else goto " << (pc + 1 + c);
+                break;
+            case 73: // FASTCALL1
+                note << "fastcall " << luau_builtin_name(a) << "(R" << b << "); else goto " << (pc + 1 + c);
+                break;
+            case 74: // FASTCALL2
+                note << "fastcall " << luau_builtin_name(a) << "(R" << b << ", R" << (aux & 0xFFu)
+                     << "); else goto " << (pc + 2 + c);
+                break;
+            case 75: // FASTCALL2K
+                note << "fastcall " << luau_builtin_name(a) << "(R" << b << ", " << fmt_k(f, aux)
+                     << "); else goto " << (pc + 2 + c);
+                break;
+            case 89: // FASTPCALL
+                note << "fastpcall (v14) R" << a;
                 break;
             default:
                 break;

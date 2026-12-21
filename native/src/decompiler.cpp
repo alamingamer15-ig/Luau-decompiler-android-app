@@ -502,12 +502,16 @@ void lift_block(
                 std::vector<TableField> fields;
                 if (op.k < proto.constants.size()) {
                     if (const auto* tc = std::get_if<TableConstant>(&proto.constants[op.k].value)) {
-                        for (uint32_t key_k : tc->keys) {
-                            auto ke = constant_to_expr(proto, key_k);
+                        for (size_t idx = 0; idx < tc->keys.size(); ++idx) {
+                            auto ke = constant_to_expr(proto, tc->keys[idx]);
+                            ExprPtr ve = Expr::nil();
+                            if (idx < tc->values.size() && tc->values[idx] >= 0) {
+                                ve = constant_to_expr(proto, static_cast<uint32_t>(tc->values[idx]));
+                            }
                             if (const auto* ks = std::get_if<ExprStr>(&ke->data); ks && is_lua_ident(ks->bytes)) {
-                                fields.push_back(TableField::name_field(ks->bytes, Expr::nil()));
+                                fields.push_back(TableField::name_field(ks->bytes, std::move(ve)));
                             } else {
-                                fields.push_back(TableField::index_field(ke, Expr::nil()));
+                                fields.push_back(TableField::index_field(ke, std::move(ve)));
                             }
                         }
                     }
@@ -1097,25 +1101,215 @@ Block emit_flat(const FlowGraph& flow, const std::vector<LiftedBlock>& blocks, c
     return out;
 }
 
-// Structured recursive emitter for common Luau patterns (if/else, numeric for, generic for).
+// Advanced structured recursive emitter for Luau control flow:
+//   - if / elseif / else diamonds
+//   - guard clauses (early return / break / continue)
+//   - numeric for loops (FORNPREP / FORNLOOP)
+//   - generic for loops (FORGPREP* / TForCall / TForLoop)
+//   - natural while loops (back-edge to branch header)
+//   - repeat..until loops (branch latch jumping back to header)
+// Falls back to emit_flat + luau_dispatch only for genuinely irreducible graphs.
 bool try_emit_structured(
     const FlowGraph& flow,
     const std::vector<LiftedBlock>& blocks,
     const DecompContext& ctx,
     Block& out) {
 
-    std::unordered_set<size_t> visited;
+    const size_t N = flow.nodes.size();
 
-    auto emit_range = [&](auto&& self, size_t b, size_t stop, Block& dst) -> bool {
+    // Detect natural loops: back-edge (latch -> hdr) where hdr dominates latch.
+    std::unordered_map<size_t, std::vector<size_t>> loop_latches;
+    for (size_t u = 0; u < N; ++u) {
+        if (!flow.nodes[u].reachable) continue;
+        for (size_t v : flow.nodes[u].succs) {
+            if (v < N && flow.nodes[v].reachable && flow.dominates(v, u)) {
+                loop_latches[v].push_back(u);
+            }
+        }
+    }
+
+    auto compute_loop_body = [&](size_t hdr) -> std::unordered_set<size_t> {
+        std::unordered_set<size_t> body;
+        auto it = loop_latches.find(hdr);
+        if (it == loop_latches.end()) return body;
+        body.insert(hdr);
+        std::vector<size_t> work;
+        for (size_t l : it->second) {
+            if (body.insert(l).second) work.push_back(l);
+        }
+        while (!work.empty()) {
+            size_t x = work.back();
+            work.pop_back();
+            for (size_t p : flow.nodes[x].preds) {
+                if (p < N && flow.nodes[p].reachable && body.insert(p).second) {
+                    work.push_back(p);
+                }
+            }
+        }
+        return body;
+    };
+
+    // BFS shortest-distance map from a start block, respecting stop and excluding header re-entry.
+    auto bfs_dist = [&](size_t start, size_t stop, const std::unordered_set<size_t>& active_hdrs) {
+        std::unordered_map<size_t, size_t> dist;
+        if (start == INVALID_BLK || start >= N || !flow.nodes[start].reachable) return dist;
+        std::vector<size_t> q;
+        dist[start] = 0;
+        q.push_back(start);
+        size_t qi = 0;
+        while (qi < q.size() && qi < 256) {
+            size_t u = q[qi++];
+            if (u == stop) continue;
+            if (active_hdrs.count(u) && u != start) continue;
+            size_t du = dist[u];
+            for (size_t v : flow.nodes[u].succs) {
+                if (v < N && flow.nodes[v].reachable && !dist.count(v)) {
+                    dist[v] = du + 1;
+                    q.push_back(v);
+                }
+            }
+        }
+        return dist;
+    };
+
+    // Find nearest common merge point reachable from both a and b (bounded by stop).
+    auto find_merge = [&](size_t a, size_t b, size_t stop, const std::unordered_set<size_t>& active_hdrs) -> size_t {
+        auto da = bfs_dist(a, stop, active_hdrs);
+        auto db = bfs_dist(b, stop, active_hdrs);
+        size_t best = INVALID_BLK;
+        size_t best_score = static_cast<size_t>(-1);
+        for (const auto& [node, d1] : da) {
+            auto it = db.find(node);
+            if (it == db.end()) continue;
+            if (node == stop) continue;
+            size_t score = d1 + it->second;
+            if (score < best_score) {
+                best_score = score;
+                best = node;
+            }
+        }
+        return best;
+    };
+
+    auto make_if = [](ExprPtr cond, Block then_b, Block else_b = {}) -> Stat {
+        if (!cond) cond = Expr::boolean(true);
+        // Flatten `else { if ... end }` into `elseif`.
+        std::vector<std::pair<ExprPtr, Block>> branches;
+        branches.emplace_back(std::move(cond), std::move(then_b));
+        while (else_b.size() == 1) {
+            auto* nested = std::get_if<StatIf>(&else_b[0].data);
+            if (!nested) break;
+            for (auto& nb : nested->branches) {
+                branches.push_back(std::move(nb));
+            }
+            Block next_else = nested->else_body ? std::move(*nested->else_body) : Block{};
+            else_b = std::move(next_else);
+        }
+        std::optional<Block> opt_else;
+        if (!else_b.empty()) opt_else = std::move(else_b);
+        return Stat::if_stmt(std::move(branches), std::move(opt_else));
+    };
+
+    auto ends_with_return_or_exit = [&](size_t blk) -> bool {
+        return blk < N && (flow.nodes[blk].term == TermKind::Return || flow.nodes[blk].term == TermKind::Exit);
+    };
+
+    std::unordered_set<size_t> visited;
+    std::unordered_set<size_t> active_hdrs;
+
+    int step_budget = 8000;
+    auto emit_range = [&](auto&& self, size_t b, size_t stop, size_t loop_cont, size_t loop_brk, Block& dst, int depth) -> bool {
+        if (depth > 64 || --step_budget <= 0) return false;
         while (b != INVALID_BLK && b != stop) {
-            if (b >= flow.nodes.size() || !flow.nodes[b].reachable) return true;
-            if (visited.count(b)) return false; // back-edge or shared join not handled -> fallback to flat
-            visited.insert(b);
+            if (b == loop_brk && loop_brk != INVALID_BLK) {
+                dst.push_back(Stat::brk());
+                return true;
+            }
+            if (b == loop_cont && loop_cont != INVALID_BLK) {
+                dst.push_back(Stat::cont());
+                return true;
+            }
+            if (b >= N || !flow.nodes[b].reachable) return true;
+            if (visited.count(b)) return false;
 
             const auto& node = flow.nodes[b];
             const auto& lb = blocks[b];
 
-            // Emit block body
+            // --- Case 1: Natural while loop header (branch with back-edge) ---
+            if (node.term == TermKind::Branch && node.succs.size() == 2 &&
+                loop_latches.count(b) && !active_hdrs.count(b)) {
+                auto lbody_set = compute_loop_body(b);
+                size_t t_blk = node.succs[0];
+                size_t f_blk = node.succs[1];
+                bool t_in = lbody_set.count(t_blk) > 0;
+                bool f_in = lbody_set.count(f_blk) > 0;
+                // Only emit while-loop if one branch enters the loop body and the other exits it.
+                if (t_in != f_in) {
+                    visited.insert(b);
+                    active_hdrs.insert(b);
+                    size_t enter_blk = t_in ? t_blk : f_blk;
+                    size_t exit_blk  = t_in ? f_blk : t_blk;
+                    ExprPtr wcond = t_in ? (lb.cond ? lb.cond : Expr::boolean(true))
+                                         : negate_expr(lb.cond);
+
+                    // Emit header setup statements before/inside condition safely
+                    Block body_blk;
+                    auto save_v = visited;
+                    bool ok = self(self, enter_blk, b, b, exit_blk, body_blk, depth + 1);
+                    active_hdrs.erase(b);
+                    if (ok && lb.stmts.empty()) {
+                        dst.push_back(Stat::while_loop(std::move(wcond), std::move(body_blk)));
+                        b = exit_blk;
+                        continue;
+                    }
+                    if (ok && !lb.stmts.empty()) {
+                        // Emit `while true do <hdr stmts> if not <wcond> then break end <body> end`
+                        Block wrap;
+                        for (const auto& s : lb.stmts) wrap.push_back(s);
+                        wrap.push_back(make_if(negate_expr(std::move(wcond)), {Stat::brk()}));
+                        for (auto& s : body_blk) wrap.push_back(std::move(s));
+                        dst.push_back(Stat::while_loop(Expr::boolean(true), std::move(wrap)));
+                        b = exit_blk;
+                        continue;
+                    }
+                    visited = save_v;
+                }
+            }
+
+            // --- Case 1b: Natural repeat..until loop (single Branch latch jumping back to b) ---
+            if (loop_latches.count(b) && loop_latches[b].size() == 1 && !active_hdrs.count(b)) {
+                size_t latch = loop_latches[b][0];
+                if (latch != b && latch < N && flow.nodes[latch].term == TermKind::Branch &&
+                    flow.nodes[latch].succs.size() == 2) {
+                    size_t lt = flow.nodes[latch].succs[0];
+                    size_t lf = flow.nodes[latch].succs[1];
+                    bool loop_on_t = (lt == b);
+                    bool loop_on_f = (lf == b);
+                    if (loop_on_t != loop_on_f) {
+                        size_t exit_blk = loop_on_t ? lf : lt;
+                        auto save_v = visited;
+                        active_hdrs.insert(b);
+                        Block rbody;
+                        // Emit body up to latch, then append latch statements.
+                        bool ok = self(self, b, latch, latch, exit_blk, rbody, depth + 1);
+                        if (ok && !visited.count(latch)) {
+                            visited.insert(latch);
+                            for (const auto& s : blocks[latch].stmts) rbody.push_back(s);
+                            ExprPtr lcond = blocks[latch].cond ? blocks[latch].cond : Expr::boolean(true);
+                            // Repeat loops while loop_cond is true, so `until` condition is its negation.
+                            ExprPtr until_cond = loop_on_t ? negate_expr(std::move(lcond)) : std::move(lcond);
+                            active_hdrs.erase(b);
+                            dst.push_back(Stat::repeat_loop(std::move(rbody), std::move(until_cond)));
+                            b = exit_blk;
+                            continue;
+                        }
+                        active_hdrs.erase(b);
+                        visited = save_v;
+                    }
+                }
+            }
+
+            visited.insert(b);
             for (const auto& s : lb.stmts) dst.push_back(s);
 
             if (node.term == TermKind::Return || node.term == TermKind::Exit) {
@@ -1126,10 +1320,11 @@ bool try_emit_structured(
                 b = node.succs[0];
                 continue;
             }
+
+            // --- Case 2: Numeric for loop (FORNPREP -> FORNLOOP) ---
             if (node.term == TermKind::ForPrep && node.succs.size() == 1 && lb.for_init && lb.for_base) {
-                // Recognize numeric for pattern: ForPrep -> ForLoop -> [body, exit]
                 size_t loop_hdr = node.succs[0];
-                if (loop_hdr < flow.nodes.size() && flow.nodes[loop_hdr].term == TermKind::ForLoop &&
+                if (loop_hdr < N && flow.nodes[loop_hdr].term == TermKind::ForLoop &&
                     flow.nodes[loop_hdr].succs.size() == 2) {
                     size_t body_start = flow.nodes[loop_hdr].succs[0];
                     size_t after_loop = flow.nodes[loop_hdr].succs[1];
@@ -1140,7 +1335,6 @@ bool try_emit_structured(
                     ExprPtr to_e = ctx.reg_expr((*lb.for_init)[1]);
                     ExprPtr step_e = ctx.reg_expr((*lb.for_init)[2]);
 
-                    // Pop initializing assignments for the loop registers if at tail of dst
                     for (int k = 0; k < 3 && !dst.empty(); ++k) {
                         const auto* a = std::get_if<StatAssign>(&dst.back().data);
                         if (!a || a->lhs.size() != 1 || a->rhs.size() != 1) break;
@@ -1151,52 +1345,649 @@ bool try_emit_structured(
                         else if (ln->name == ctx.reg_name((*lb.for_init)[2])) { step_e = a->rhs[0]; dst.pop_back(); }
                         else break;
                     }
-                    // Hide default step `1`
                     if (const auto* si = std::get_if<ExprInt>(&step_e->data); si && si->val == 1) {
                         step_e.reset();
                     }
 
                     Block body_blk;
-                    // Body loops back to loop_hdr
-                    if (!self(self, body_start, loop_hdr, body_blk)) return false;
-                    dst.push_back(Stat::num_for(var_name, from_e, to_e, step_e, std::move(body_blk)));
-                    b = after_loop;
-                    continue;
+                    auto save_v = visited;
+                    if (self(self, body_start, loop_hdr, loop_hdr, after_loop, body_blk, depth + 1)) {
+                        dst.push_back(Stat::num_for(var_name, from_e, to_e, step_e, std::move(body_blk)));
+                        b = after_loop;
+                        continue;
+                    }
+                    visited = save_v;
                 }
                 return false;
             }
+
+            // --- Case 3: Generic for loop (TForCall -> TForLoop) ---
+            if (node.term == TermKind::TForCall && node.succs.size() == 1 && lb.for_base && lb.tfor_nvars) {
+                size_t loop_blk = node.succs[0];
+                if (loop_blk < N && flow.nodes[loop_blk].term == TermKind::TForLoop &&
+                    flow.nodes[loop_blk].succs.size() == 2) {
+                    size_t body_start = flow.nodes[loop_blk].succs[0];
+                    size_t after_loop = flow.nodes[loop_blk].succs[1];
+                    visited.insert(loop_blk);
+
+                    Reg base = *lb.for_base;
+                    uint16_t nvars = *lb.tfor_nvars;
+                    std::vector<std::string> vars;
+                    for (uint16_t i = 0; i < nvars; ++i) {
+                        vars.push_back(ctx.reg_name(static_cast<Reg>(base + 3 + i)));
+                    }
+
+                    // Default iterator expressions are the 3 generator registers (gen, state, ctrl).
+                    std::vector<ExprPtr> iters = {
+                        ctx.reg_expr(base),
+                        ctx.reg_expr(static_cast<Reg>(base + 1)),
+                        ctx.reg_expr(static_cast<Reg>(base + 2))
+                    };
+                    // If the preceding statement assigned all 3 generator registers (e.g. `v2, v3, v4 = ipairs(v0)`), fold it.
+                    if (!dst.empty()) {
+                        const auto* a = std::get_if<StatAssign>(&dst.back().data);
+                        if (a && a->lhs.size() == 3 && !a->rhs.empty()) {
+                            const auto* l0 = std::get_if<ExprName>(&a->lhs[0]->data);
+                            const auto* l1 = std::get_if<ExprName>(&a->lhs[1]->data);
+                            const auto* l2 = std::get_if<ExprName>(&a->lhs[2]->data);
+                            if (l0 && l1 && l2 &&
+                                l0->name == ctx.reg_name(base) &&
+                                l1->name == ctx.reg_name(static_cast<Reg>(base + 1)) &&
+                                l2->name == ctx.reg_name(static_cast<Reg>(base + 2))) {
+                                iters = a->rhs;
+                                dst.pop_back();
+                            }
+                        }
+                    }
+
+                    Block body_blk;
+                    auto save_v = visited;
+                    if (self(self, body_start, b, b, after_loop, body_blk, depth + 1)) {
+                        dst.push_back(Stat::gen_for(std::move(vars), std::move(iters), std::move(body_blk)));
+                        b = after_loop;
+                        continue;
+                    }
+                    visited = save_v;
+                }
+                return false;
+            }
+
+            // --- Case 4: Branch (if / elseif / else / guard clause) ---
             if (node.term == TermKind::Branch && node.succs.size() == 2) {
                 size_t t_blk = node.succs[0];
                 size_t f_blk = node.succs[1];
+                ExprPtr cond = lb.cond ? lb.cond : Expr::boolean(true);
 
-                // Simple if (cond) then { f_blk } end -> when t_blk is a merge point dominated by b
-                if (flow.dominates(b, f_blk) && flow.dominates(b, t_blk)) {
-                    // Find immediate post-join candidate (t_blk if f_blk ends at t_blk)
-                    Block then_body;
-                    auto save = visited;
-                    if (self(self, f_blk, t_blk, then_body)) {
-                        dst.push_back(Stat::if_stmt({{negate_expr(lb.cond), std::move(then_body)}}));
-                        b = t_blk;
-                        continue;
+                // 4a. Early return / break / continue guard on t_blk: `if cond then <t_blk> end; <f_blk>`
+                if (t_blk == loop_brk && loop_brk != INVALID_BLK && f_blk != stop) {
+                    dst.push_back(make_if(cond, {Stat::brk()}));
+                    b = f_blk;
+                    continue;
+                }
+                if (f_blk == loop_brk && loop_brk != INVALID_BLK && t_blk != stop) {
+                    dst.push_back(make_if(negate_expr(cond), {Stat::brk()}));
+                    b = t_blk;
+                    continue;
+                }
+                if (t_blk == loop_cont && loop_cont != INVALID_BLK && f_blk != stop) {
+                    dst.push_back(make_if(cond, {Stat::cont()}));
+                    b = f_blk;
+                    continue;
+                }
+                if (f_blk == loop_cont && loop_cont != INVALID_BLK && t_blk != stop) {
+                    dst.push_back(make_if(negate_expr(cond), {Stat::cont()}));
+                    b = t_blk;
+                    continue;
+                }
+
+                // 4b. Simple one-sided if: `if not cond then <f_blk..t_blk> end; <t_blk>`
+                if (t_blk == stop && f_blk != stop) {
+                    Block body_b;
+                    auto save_v = visited;
+                    if (self(self, f_blk, t_blk, loop_cont, loop_brk, body_b, depth + 1)) {
+                        dst.push_back(make_if(negate_expr(cond), std::move(body_b)));
+                        return true;
                     }
-                    visited = save;
-                    Block else_body;
-                    if (self(self, t_blk, f_blk, else_body)) {
-                        dst.push_back(Stat::if_stmt({{lb.cond ? lb.cond : Expr::boolean(true), std::move(else_body)}}));
+                    visited = save_v;
+                }
+                if (f_blk == stop && t_blk != stop) {
+                    Block body_b;
+                    auto save_v = visited;
+                    if (self(self, t_blk, f_blk, loop_cont, loop_brk, body_b, depth + 1)) {
+                        dst.push_back(make_if(cond, std::move(body_b)));
+                        return true;
+                    }
+                    visited = save_v;
+                }
+
+                // 4c. Guard clause where one branch terminates early (`return`/`exit`)
+                if (ends_with_return_or_exit(t_blk) && !visited.count(t_blk) && flow.nodes[t_blk].preds.size() == 1) {
+                    Block early_b;
+                    auto save_v = visited;
+                    if (self(self, t_blk, INVALID_BLK, loop_cont, loop_brk, early_b, depth + 1)) {
+                        dst.push_back(make_if(cond, std::move(early_b)));
                         b = f_blk;
                         continue;
                     }
-                    visited = save;
+                    visited = save_v;
                 }
+                if (ends_with_return_or_exit(f_blk) && !visited.count(f_blk) && flow.nodes[f_blk].preds.size() == 1) {
+                    Block early_b;
+                    auto save_v = visited;
+                    if (self(self, f_blk, INVALID_BLK, loop_cont, loop_brk, early_b, depth + 1)) {
+                        dst.push_back(make_if(negate_expr(cond), std::move(early_b)));
+                        b = t_blk;
+                        continue;
+                    }
+                    visited = save_v;
+                }
+
+                // 4d. Two-branch diamond: `if cond then <t..merge> else <f..merge> end; <merge>`
+                size_t merge = find_merge(t_blk, f_blk, stop, active_hdrs);
+                if (merge != INVALID_BLK && merge != t_blk && merge != f_blk) {
+                    auto save_v = visited;
+                    Block then_b, else_b;
+                    bool ok_t = self(self, t_blk, merge, loop_cont, loop_brk, then_b, depth + 1);
+                    bool ok_f = ok_t && self(self, f_blk, merge, loop_cont, loop_brk, else_b, depth + 1);
+                    if (ok_t && ok_f) {
+                        dst.push_back(make_if(cond, std::move(then_b), std::move(else_b)));
+                        b = merge;
+                        continue;
+                    }
+                    visited = save_v;
+                }
+
+                // 4e. Simple one-sided if where one branch actually flows into the other
+                if (merge == t_blk && f_blk != t_blk && !visited.count(f_blk)) {
+                    auto save_v = visited;
+                    Block body_b;
+                    if (self(self, f_blk, t_blk, loop_cont, loop_brk, body_b, depth + 1)) {
+                        dst.push_back(make_if(negate_expr(cond), std::move(body_b)));
+                        b = t_blk;
+                        continue;
+                    }
+                    visited = save_v;
+                }
+                if (merge == f_blk && t_blk != f_blk && !visited.count(t_blk)) {
+                    auto save_v = visited;
+                    Block body_b;
+                    if (self(self, t_blk, f_blk, loop_cont, loop_brk, body_b, depth + 1)) {
+                        dst.push_back(make_if(cond, std::move(body_b)));
+                        b = f_blk;
+                        continue;
+                    }
+                    visited = save_v;
+                }
+
+                // 4f. Fork-to-stop (both branches end with return/break/continue/stop)
+                {
+                    auto save_v = visited;
+                    Block then_b, else_b;
+                    bool ok_t = self(self, t_blk, stop, loop_cont, loop_brk, then_b, depth + 1);
+                    bool ok_f = ok_t && self(self, f_blk, stop, loop_cont, loop_brk, else_b, depth + 1);
+                    if (ok_t && ok_f) {
+                        dst.push_back(make_if(cond, std::move(then_b), std::move(else_b)));
+                        return true;
+                    }
+                    visited = save_v;
+                }
+
                 return false;
             }
+
             return false;
         }
         return true;
     };
 
-    return emit_range(emit_range, flow.entry, INVALID_BLK, out);
+    return emit_range(emit_range, flow.entry, INVALID_BLK, INVALID_BLK, INVALID_BLK, out, 0);
 }
+
+
+// Check if an expression is provably truthy in Luau (safe for `cond and A or B` ternary folding).
+bool is_provably_truthy(const ExprPtr& e) {
+    if (!e) return false;
+    return std::holds_alternative<ExprInt>(e->data) ||
+           std::holds_alternative<ExprFloat>(e->data) ||
+           std::holds_alternative<ExprStr>(e->data) ||
+           std::holds_alternative<ExprTable>(e->data) ||
+           std::holds_alternative<ExprFunc>(e->data) ||
+           std::holds_alternative<ExprTrue>(e->data);
+}
+
+bool same_name_expr(const ExprPtr& a, const ExprPtr& b) {
+    if (!a || !b) return false;
+    auto* na = std::get_if<ExprName>(&a->data);
+    auto* nb = std::get_if<ExprName>(&b->data);
+    return na && nb && na->name == nb->name;
+}
+
+bool is_simple_single_assign(const Block& blk, std::string& out_name, ExprPtr& out_rhs) {
+    if (blk.size() != 1) return false;
+    auto* as = std::get_if<StatAssign>(&blk[0].data);
+    if (!as || as->lhs.size() != 1 || as->rhs.size() != 1) return false;
+    auto* nm = std::get_if<ExprName>(&as->lhs[0]->data);
+    if (!nm) return false;
+    out_name = nm->name;
+    out_rhs = as->rhs[0];
+    return true;
+}
+
+bool is_negated_of(const ExprPtr& maybe_not, const ExprPtr& inner) {
+    if (!maybe_not || !inner) return false;
+    if (auto* u = std::get_if<ExprUnOp>(&maybe_not->data); u && u->op == UnOp::Not) {
+        return same_name_expr(u->operand, inner);
+    }
+    return false;
+}
+
+// Recover idiomatic Luau `and`/`or` and ternary `cond and A or B` expressions from structured if blocks.
+void recover_luau_exprs(Block& blk) {
+    for (auto& s : blk) {
+        for_each_child_block(s, recover_luau_exprs);
+    }
+    for (size_t i = 0; i < blk.size(); ++i) {
+        auto* iff = std::get_if<StatIf>(&blk[i].data);
+        if (!iff || iff->branches.size() != 1) continue;
+        ExprPtr cond = iff->branches[0].first;
+        const Block& t_b = iff->branches[0].second;
+
+        // Pattern A: `if cond then x = A else x = B end`
+        if (iff->else_body) {
+            std::string n1, n2;
+            ExprPtr e1, e2;
+            if (is_simple_single_assign(t_b, n1, e1) &&
+                is_simple_single_assign(*iff->else_body, n2, e2) && n1 == n2) {
+                if (same_name_expr(cond, e1) && !same_name_expr(cond, e2)) {
+                    // `if cond then x = cond else x = B end` => `x = cond or B`
+                    blk[i] = Stat::assign({Expr::name(n1)}, {Expr::binop(BinOp::Or, cond, e2)});
+                    continue;
+                }
+                if (same_name_expr(cond, e2) && !same_name_expr(cond, e1)) {
+                    // `if cond then x = A else x = cond end` => `x = cond and A`
+                    blk[i] = Stat::assign({Expr::name(n1)}, {Expr::binop(BinOp::And, cond, e1)});
+                    continue;
+                }
+                if (is_provably_truthy(e1)) {
+                    // `if cond then x = truthy else x = B end` => `x = cond and truthy or B`
+                    ExprPtr and_e = Expr::binop(BinOp::And, cond, e1);
+                    blk[i] = Stat::assign({Expr::name(n1)}, {Expr::binop(BinOp::Or, and_e, e2)});
+                    continue;
+                }
+            }
+        }
+
+        // Pattern B: `x = cond; if not x then x = B end` => `x = cond or B`
+        //            `x = cond; if x then x = B end`     => `x = cond and B`
+        if (!iff->else_body && i > 0) {
+            auto* prev = std::get_if<StatAssign>(&blk[i - 1].data);
+            std::string n_if;
+            ExprPtr e_if;
+            if (prev && prev->lhs.size() == 1 && prev->rhs.size() == 1 &&
+                is_simple_single_assign(t_b, n_if, e_if)) {
+                auto* pn = std::get_if<ExprName>(&prev->lhs[0]->data);
+                if (pn && pn->name == n_if) {
+                    if (is_negated_of(cond, prev->lhs[0])) {
+                        prev->rhs[0] = Expr::binop(BinOp::Or, prev->rhs[0], e_if);
+                        blk.erase(blk.begin() + static_cast<std::ptrdiff_t>(i));
+                        --i;
+                        continue;
+                    }
+                    if (same_name_expr(cond, prev->lhs[0])) {
+                        prev->rhs[0] = Expr::binop(BinOp::And, prev->rhs[0], e_if);
+                        blk.erase(blk.begin() + static_cast<std::ptrdiff_t>(i));
+                        --i;
+                        continue;
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Post-structuring AST readability passes
+// ---------------------------------------------------------------------------
+
+bool expr_is_bool_or_cmp(const ExprPtr& e) {
+    if (!e) return false;
+    if (std::holds_alternative<ExprTrue>(e->data) || std::holds_alternative<ExprFalse>(e->data)) return true;
+    if (const auto* b = std::get_if<ExprBinOp>(&e->data)) {
+        return b->op == BinOp::Eq || b->op == BinOp::Ne ||
+               b->op == BinOp::Lt || b->op == BinOp::Le ||
+               b->op == BinOp::Gt || b->op == BinOp::Ge;
+    }
+    return false;
+}
+
+void simplify_negations_expr(ExprPtr& e) {
+    if (!e) return;
+    std::visit([](auto& node) {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, ExprBinOp>) {
+            simplify_negations_expr(node.lhs);
+            simplify_negations_expr(node.rhs);
+        } else if constexpr (std::is_same_v<T, ExprUnOp>) {
+            simplify_negations_expr(node.operand);
+        } else if constexpr (std::is_same_v<T, ExprIndex>) {
+            simplify_negations_expr(node.table);
+            simplify_negations_expr(node.key);
+        } else if constexpr (std::is_same_v<T, ExprCall>) {
+            simplify_negations_expr(node.func);
+            for (auto& a : node.args) simplify_negations_expr(a);
+        } else if constexpr (std::is_same_v<T, ExprMethod>) {
+            simplify_negations_expr(node.obj);
+            for (auto& a : node.args) simplify_negations_expr(a);
+        } else if constexpr (std::is_same_v<T, ExprTable>) {
+            for (auto& f : node.fields) {
+                simplify_negations_expr(f.key);
+                simplify_negations_expr(f.value);
+            }
+        }
+    }, e->data);
+
+    auto* u = std::get_if<ExprUnOp>(&e->data);
+    if (!u || u->op != UnOp::Not || !u->operand) return;
+
+    if (std::holds_alternative<ExprTrue>(u->operand->data)) {
+        e = Expr::boolean(false);
+        return;
+    }
+    if (std::holds_alternative<ExprFalse>(u->operand->data)) {
+        e = Expr::boolean(true);
+        return;
+    }
+    if (auto* inner_u = std::get_if<ExprUnOp>(&u->operand->data);
+        inner_u && inner_u->op == UnOp::Not && expr_is_bool_or_cmp(inner_u->operand)) {
+        e = inner_u->operand;
+        return;
+    }
+    if (auto* b = std::get_if<ExprBinOp>(&u->operand->data)) {
+        std::optional<BinOp> inv;
+        switch (b->op) {
+            case BinOp::Eq: inv = BinOp::Ne; break;
+            case BinOp::Ne: inv = BinOp::Eq; break;
+            case BinOp::Lt: inv = BinOp::Ge; break;
+            case BinOp::Ge: inv = BinOp::Lt; break;
+            case BinOp::Le: inv = BinOp::Gt; break;
+            case BinOp::Gt: inv = BinOp::Le; break;
+            default: break;
+        }
+        if (inv) {
+            e = Expr::binop(*inv, b->lhs, b->rhs);
+            return;
+        }
+    }
+}
+
+void for_each_expr_in_stat(Stat& s, const std::function<void(ExprPtr&)>& fn) {
+    std::visit([&](auto& node) {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, StatAssign>) {
+            for (auto& e : node.lhs) fn(e);
+            for (auto& e : node.rhs) fn(e);
+        } else if constexpr (std::is_same_v<T, StatLocal>) {
+            for (auto& e : node.values) fn(e);
+        } else if constexpr (std::is_same_v<T, StatCall>) {
+            fn(node.expr);
+        } else if constexpr (std::is_same_v<T, StatReturn>) {
+            for (auto& e : node.values) fn(e);
+        } else if constexpr (std::is_same_v<T, StatIf>) {
+            for (auto& [c, _] : node.branches) fn(c);
+        } else if constexpr (std::is_same_v<T, StatWhile>) {
+            fn(node.cond);
+        } else if constexpr (std::is_same_v<T, StatRepeat>) {
+            fn(node.cond);
+        } else if constexpr (std::is_same_v<T, StatNumFor>) {
+            fn(node.from);
+            fn(node.to);
+            if (node.step) fn(node.step);
+        } else if constexpr (std::is_same_v<T, StatGenFor>) {
+            for (auto& e : node.iters) fn(e);
+        }
+    }, s.data);
+}
+
+void simplify_negations(Block& blk) {
+    for (auto& s : blk) {
+        for_each_expr_in_stat(s, simplify_negations_expr);
+        for_each_child_block(s, simplify_negations);
+    }
+}
+
+bool is_safe_call_base(const ExprPtr& e) {
+    if (!e) return false;
+    return std::holds_alternative<ExprName>(e->data) ||
+           std::holds_alternative<ExprIndex>(e->data) ||
+           std::holds_alternative<ExprCall>(e->data) ||
+           std::holds_alternative<ExprMethod>(e->data);
+}
+
+// Fold self-reassigning chains like:
+//   v0 = game; v0 = v0:GetService("Players")  => v0 = game:GetService("Players")
+//   v8 = require; v8 = v8(v7.Config)          => v8 = require(v7.Config)
+//   v15 = script; v15 = v15.Parent            => v15 = script.Parent
+void fold_call_temps(Block& blk) {
+    for (auto& s : blk) {
+        for_each_child_block(s, fold_call_temps);
+    }
+
+    // Remove trivial `v = v` self-assignments
+    blk.erase(std::remove_if(blk.begin(), blk.end(), [](const Stat& s) {
+        const auto* a = std::get_if<StatAssign>(&s.data);
+        if (!a || a->lhs.size() != 1 || a->rhs.size() != 1) return false;
+        return same_name_expr(a->lhs[0], a->rhs[0]);
+    }), blk.end());
+
+    size_t i = 0;
+    while (i + 1 < blk.size()) {
+        auto* prev = std::get_if<StatAssign>(&blk[i].data);
+        auto* next = std::get_if<StatAssign>(&blk[i + 1].data);
+        if (!prev || !next) { ++i; continue; }
+        if (prev->lhs.size() != 1 || prev->rhs.size() != 1) { ++i; continue; }
+        if (next->lhs.size() != 1 || next->rhs.size() != 1) { ++i; continue; }
+
+        auto* pn = std::get_if<ExprName>(&prev->lhs[0]->data);
+        auto* nn = std::get_if<ExprName>(&next->lhs[0]->data);
+        if (!pn || !nn || pn->name != nn->name) { ++i; continue; }
+        if (!is_safe_call_base(prev->rhs[0])) { ++i; continue; }
+
+        const std::string& vname = pn->name;
+        ExprPtr& nrhs = next->rhs[0];
+        if (!nrhs) { ++i; continue; }
+
+        bool folded = false;
+        if (auto* m = std::get_if<ExprMethod>(&nrhs->data)) {
+            if (same_name_expr(m->obj, prev->lhs[0])) {
+                bool in_args = false;
+                for (const auto& arg : m->args) {
+                    if (count_name_in_expr(arg, vname) > 0) { in_args = true; break; }
+                }
+                if (!in_args) {
+                    m->obj = prev->rhs[0];
+                    folded = true;
+                }
+            }
+        } else if (auto* c = std::get_if<ExprCall>(&nrhs->data)) {
+            if (same_name_expr(c->func, prev->lhs[0])) {
+                bool in_args = false;
+                for (const auto& arg : c->args) {
+                    if (count_name_in_expr(arg, vname) > 0) { in_args = true; break; }
+                }
+                if (!in_args) {
+                    c->func = prev->rhs[0];
+                    folded = true;
+                }
+            }
+        } else if (auto* ix = std::get_if<ExprIndex>(&nrhs->data)) {
+            if (same_name_expr(ix->table, prev->lhs[0]) && count_name_in_expr(ix->key, vname) == 0) {
+                ix->table = prev->rhs[0];
+                folded = true;
+            }
+        }
+
+        if (folded) {
+            blk.erase(blk.begin() + static_cast<std::ptrdiff_t>(i));
+            if (i > 0) --i;
+            continue;
+        }
+        ++i;
+    }
+}
+
+bool is_const_key_expr(const ExprPtr& e) {
+    if (!e) return false;
+    return std::holds_alternative<ExprInt>(e->data) ||
+           std::holds_alternative<ExprFloat>(e->data) ||
+           std::holds_alternative<ExprStr>(e->data) ||
+           std::holds_alternative<ExprTrue>(e->data) ||
+           std::holds_alternative<ExprFalse>(e->data);
+}
+
+// Reconstruct table literals from sequential initialization:
+//   t = {}; t.a = 1; t.b = 2  =>  t = { a = 1, b = 2 }
+//   t = {}; t[1] = x; t[2] = y => t = { x, y }
+void reconstruct_table_literals(Block& blk) {
+    for (auto& s : blk) {
+        for_each_child_block(s, reconstruct_table_literals);
+    }
+
+    for (size_t i = 0; i < blk.size(); ++i) {
+        auto* as = std::get_if<StatAssign>(&blk[i].data);
+        if (!as || as->lhs.size() != 1 || as->rhs.size() != 1) continue;
+        auto* tn = std::get_if<ExprName>(&as->lhs[0]->data);
+        if (!tn) continue;
+        auto* tbl = std::get_if<ExprTable>(&as->rhs[0]->data);
+        if (!tbl) continue;
+
+        const std::string& tname = tn->name;
+        int64_t next_arr_idx = 1;
+        for (const auto& f : tbl->fields) {
+            if (f.kind == TableField::Kind::Value) ++next_arr_idx;
+        }
+
+        while (i + 1 < blk.size() && tbl->fields.size() < 64) {
+            auto* nxt = std::get_if<StatAssign>(&blk[i + 1].data);
+            if (!nxt || nxt->lhs.size() != 1 || nxt->rhs.size() != 1) break;
+            auto* ix = std::get_if<ExprIndex>(&nxt->lhs[0]->data);
+            if (!ix || !same_name_expr(ix->table, as->lhs[0])) break;
+            if (!is_const_key_expr(ix->key)) break;
+            if (count_name_in_expr(nxt->rhs[0], tname) > 0) break;
+
+            if (const auto* ki = std::get_if<ExprInt>(&ix->key->data); ki && ki->val == next_arr_idx) {
+                tbl->fields.push_back(TableField::value_field(nxt->rhs[0]));
+                ++next_arr_idx;
+            } else if (const auto* ks = std::get_if<ExprStr>(&ix->key->data); ks && is_lua_ident(ks->bytes)) {
+                // If DUPTABLE already pre-allocated this key with nil, update in place!
+                bool updated = false;
+                for (auto& ef : tbl->fields) {
+                    if (ef.kind == TableField::Kind::Name && ef.name == ks->bytes &&
+                        ef.value && std::holds_alternative<ExprNil>(ef.value->data)) {
+                        ef.value = nxt->rhs[0];
+                        updated = true;
+                        break;
+                    }
+                }
+                if (!updated) {
+                    tbl->fields.push_back(TableField::name_field(ks->bytes, nxt->rhs[0]));
+                }
+            } else {
+                tbl->fields.push_back(TableField::index_field(ix->key, nxt->rhs[0]));
+            }
+            blk.erase(blk.begin() + static_cast<std::ptrdiff_t>(i + 1));
+        }
+    }
+}
+
+void collect_used_names_expr(const ExprPtr& e, std::set<std::string>& out) {
+    if (!e) return;
+    std::visit([&](const auto& node) {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, ExprName>) {
+            out.insert(node.name);
+        } else if constexpr (std::is_same_v<T, ExprBinOp>) {
+            collect_used_names_expr(node.lhs, out);
+            collect_used_names_expr(node.rhs, out);
+        } else if constexpr (std::is_same_v<T, ExprUnOp>) {
+            collect_used_names_expr(node.operand, out);
+        } else if constexpr (std::is_same_v<T, ExprIndex>) {
+            collect_used_names_expr(node.table, out);
+            collect_used_names_expr(node.key, out);
+        } else if constexpr (std::is_same_v<T, ExprCall>) {
+            collect_used_names_expr(node.func, out);
+            for (const auto& a : node.args) collect_used_names_expr(a, out);
+        } else if constexpr (std::is_same_v<T, ExprMethod>) {
+            collect_used_names_expr(node.obj, out);
+            for (const auto& a : node.args) collect_used_names_expr(a, out);
+        } else if constexpr (std::is_same_v<T, ExprTable>) {
+            for (const auto& f : node.fields) {
+                collect_used_names_expr(f.key, out);
+                collect_used_names_expr(f.value, out);
+            }
+        }
+    }, e->data);
+}
+
+void collect_used_names_stat(Stat& s, std::set<std::string>& out) {
+    for_each_expr_in_stat(s, [&](ExprPtr& e) { collect_used_names_expr(e, out); });
+    for_each_child_block(s, [&](Block& sub) {
+        for (auto& ss : sub) collect_used_names_stat(ss, out);
+    });
+}
+
+// Declare locals cleanly at first top-level single assignment when safe,
+// grouping only variables first assigned inside nested blocks at function top.
+void emit_scoped_locals(Block& body, const std::set<std::string>& skip) {
+    std::set<std::string> hoisted;
+    std::vector<std::string> hoist_order;
+    std::set<std::string> declared = skip;
+    std::set<std::string> seen_used;
+
+    for (size_t i = 0; i < body.size(); ++i) {
+        auto* as = std::get_if<StatAssign>(&body[i].data);
+        if (as && as->lhs.size() == 1 && as->rhs.size() == 1) {
+            if (auto* nm = std::get_if<ExprName>(&as->lhs[0]->data)) {
+                // Collect names read by RHS first
+                std::set<std::string> rhs_used;
+                collect_used_names_expr(as->rhs[0], rhs_used);
+                for (const auto& u : rhs_used) seen_used.insert(u);
+
+                if (!declared.count(nm->name) && !seen_used.count(nm->name) && !rhs_used.count(nm->name)) {
+                    declared.insert(nm->name);
+                    body[i] = Stat::local({nm->name}, {as->rhs[0]});
+                    continue;
+                }
+            }
+        }
+
+        // Track names assigned inside nested/multi-target statements that still need hoisting.
+        std::vector<std::string> sub_assigned;
+        std::set<std::string> sub_seen;
+        Block single{body[i]};
+        collect_assigned_vars(single, declared, sub_assigned, sub_seen);
+        for (const auto& v : sub_assigned) {
+            if (hoisted.insert(v).second) {
+                hoist_order.push_back(v);
+                declared.insert(v);
+            }
+        }
+        collect_used_names_stat(body[i], seen_used);
+    }
+
+    if (!hoist_order.empty()) {
+        // Chunk into lines of at most 16 names if needed for readability
+        body.insert(body.begin(), Stat::local(std::move(hoist_order)));
+    }
+}
+
+std::shared_ptr<FuncBody> decompile_proto(
+    const Proto& proto,
+    const std::vector<std::string>& upnames);
+
+// ---------------------------------------------------------------------------
+// Expression / Statement lifting for one basic block
+// ---------------------------------------------------------------------------
 
 std::shared_ptr<FuncBody> decompile_proto(
     const Proto& proto,
@@ -1235,21 +2026,19 @@ std::shared_ptr<FuncBody> decompile_proto(
 
     prune_labels(body);
     luau_continue(body);
+    recover_luau_exprs(body);
+    simplify_negations(body);
+    fold_call_temps(body);
+    reconstruct_table_literals(body);
     if (has_goto_or_label(body)) {
         luau_dispatch(body);
     }
 
-    // Declare locals for variables assigned in the function that aren't parameters or upvalues.
+    // Declare locals cleanly at first top-level assignment when safe, hoisting nested ones.
     std::set<std::string> skip(fb->params.begin(), fb->params.end());
     for (const auto& u : upnames) skip.insert(u);
     skip.insert("__pc");
-    std::vector<std::string> local_order;
-    std::set<std::string> seen;
-    collect_assigned_vars(body, skip, local_order, seen);
-    if (!local_order.empty()) {
-        // Group initial local declaration at top of function (clean & always valid in Luau).
-        body.insert(body.begin(), Stat::local(std::move(local_order)));
-    }
+    emit_scoped_locals(body, skip);
 
     fb->body = std::move(body);
     return fb;
