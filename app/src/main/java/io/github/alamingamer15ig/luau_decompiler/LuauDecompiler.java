@@ -11,4 +11,10 @@ public final class LuauDecompiler {
 
     /** Decompile a complete raw Luau bytecode file into reconstructed Luau source. */
     public static native String decompile(byte[] bytecode);
+
+    /** Disassemble a complete raw Luau bytecode file into readable instructions. */
+    public static native String disassemble(byte[] bytecode);
+
+    /** Dump the control-flow graph for a complete raw Luau bytecode file. */
+    public static native String dumpCfg(byte[] bytecode);
 }
