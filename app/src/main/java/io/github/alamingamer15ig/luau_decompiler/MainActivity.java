@@ -221,16 +221,23 @@ public class MainActivity extends Activity {
                     toast("Decompilation complete.");
                 });
             } catch (Exception error) {
-                String message = error.getMessage();
-                if (message == null || message.isEmpty()) {
-                    message = error.getClass().getSimpleName();
-                }
-                final String errorMessage = message;
-                runOnUiThread(() -> {
-                    outputStatusView.setText("Decompilation failed: " + errorMessage);
-                    toast("Decompilation failed: " + errorMessage);
-                });
+                showDecompilationError(error);
+            } catch (LinkageError error) {
+                // Includes UnsatisfiedLinkError and ExceptionInInitializerError.
+                showDecompilationError(error);
             }
+        });
+    }
+
+    private void showDecompilationError(Throwable error) {
+        String message = error.getMessage();
+        if (message == null || message.isEmpty()) {
+            message = error.getClass().getSimpleName();
+        }
+        final String errorMessage = message;
+        runOnUiThread(() -> {
+            outputStatusView.setText("Decompilation failed: " + errorMessage);
+            toast("Decompilation failed: " + errorMessage);
         });
     }
 
