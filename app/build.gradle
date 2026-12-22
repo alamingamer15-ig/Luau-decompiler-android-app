@@ -18,6 +18,27 @@ android {
         }
     }
 
+    signingConfigs {
+        release {
+            def keystorePath = System.getenv('ANDROID_KEYSTORE_PATH')
+            if (keystorePath) {
+                storeFile file(keystorePath)
+                storePassword ''
+                keyAlias System.getenv('ANDROID_KEY_ALIAS')
+                keyPassword ''
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            if (System.getenv('ANDROID_KEYSTORE_PATH')) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
+
     externalNativeBuild {
         cmake {
             path file('../native/CMakeLists.txt')
