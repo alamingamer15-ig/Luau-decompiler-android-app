@@ -293,7 +293,8 @@ ParseResult parse_luau_bytecode(std::span<const uint8_t> data) {
         if (version >= LBC_TYPE_VERSION_MIN) {
             p.flags = r.read_u8();
             uint32_t typesize = r.read_varint();
-            if (typesize > 0) r.skip(typesize);
+            if (typesize > r.remaining()) r.fail("Type information exceeds remaining bytecode");
+            else if (typesize > 0) r.skip(typesize);
         }
 
         // Instructions
@@ -337,6 +338,10 @@ ParseResult parse_luau_bytecode(std::span<const uint8_t> data) {
                     break;
                 case LBC_CONSTANT_TABLE: {
                     uint32_t keys = r.read_varint();
+                    if (keys > r.remaining()) {
+                        r.fail("Table key count exceeds remaining bytecode");
+                        break;
+                    }
                     TableConstant tc;
                     tc.keys.reserve(keys);
                     for (uint32_t k = 0; k < keys && r.ok(); ++k) {
@@ -361,6 +366,10 @@ ParseResult parse_luau_bytecode(std::span<const uint8_t> data) {
                 }
                 case LBC_CONSTANT_TABLE_WITH_CONSTANTS: {
                     uint32_t keys = r.read_varint();
+                    if (keys > r.remaining() / 5) {
+                        r.fail("Table-with-constants key count exceeds remaining bytecode");
+                        break;
+                    }
                     TableConstant tc;
                     tc.keys.reserve(keys);
                     tc.values.reserve(keys);
@@ -427,6 +436,10 @@ ParseResult parse_luau_bytecode(std::span<const uint8_t> data) {
                 p.locals.push_back(std::move(lv));
             }
             uint32_t sizeupvals = r.read_varint();
+            if (sizeupvals > r.remaining()) {
+                r.fail("Upvalue name count exceeds remaining bytecode");
+                break;
+            }
             p.upvalue_names.reserve(sizeupvals);
             for (uint32_t j = 0; j < sizeupvals && r.ok(); ++j) {
                 p.upvalue_names.push_back(r.read_string_ref(strings));
@@ -435,6 +448,10 @@ ParseResult parse_luau_bytecode(std::span<const uint8_t> data) {
 
         if (version >= 14 && r.ok()) {
             uint32_t extra_cnt = r.read_varint();
+            if (extra_cnt > r.remaining() / 2) {
+                r.fail("Extra data count exceeds remaining bytecode");
+                break;
+            }
             for (uint32_t j = 0; j < extra_cnt && r.ok(); ++j) {
                 (void)r.read_u8();
                 (void)r.read_varint();
@@ -461,15 +478,10 @@ ParseResult parse_luau_bytecode(std::span<const uint8_t> data) {
 
     // Validate child indices and reject cycles/deep graphs before recursive expansion.
     std::vector<uint8_t> visit_state(proto_count, 0);
-    std::vector<uint32_t> parent_count(proto_count, 0);
     for (const auto& kids : child_indices) {
         for (uint32_t kid : kids) {
             if (kid >= proto_count) {
                 res.error = "Child prototype index is out of range";
-                return res;
-            }
-            if (++parent_count[kid] > 1) {
-                res.error = "Prototype is referenced by multiple parents";
                 return res;
             }
         }
@@ -492,15 +504,17 @@ ParseResult parse_luau_bytecode(std::span<const uint8_t> data) {
     }
 
     // Build recursive proto tree, mapping flat proto IDs to local child indices.
+    size_t expanded_nodes = 0;
+    constexpr size_t MAX_EXPANDED_PROTOS = 100000;
     auto build_tree = [&](auto&& self, uint32_t id) -> Proto {
+        if (++expanded_nodes > MAX_EXPANDED_PROTOS) return Proto{};
         Proto node = protos[id];
         std::vector<uint32_t> kids = child_indices[id];
         node.p.clear();
         node.p.reserve(kids.size());
         for (uint32_t kid_global : kids) {
-            if (kid_global < proto_count) {
-                node.p.push_back(self(self, kid_global));
-            }
+            if (expanded_nodes > MAX_EXPANDED_PROTOS) break;
+            node.p.push_back(self(self, kid_global));
         }
         // Remap DUPCLOSURE constant proto indices from global proto ID to local child index.
         for (auto& k : node.constants) {
@@ -518,6 +532,10 @@ ParseResult parse_luau_bytecode(std::span<const uint8_t> data) {
     };
 
     res.main_proto = build_tree(build_tree, main_id);
+    if (expanded_nodes > MAX_EXPANDED_PROTOS) {
+        res.error = "Expanded Luau prototype graph exceeds safety limit";
+        return res;
+    }
     res.ok = true;
     return res;
 }
