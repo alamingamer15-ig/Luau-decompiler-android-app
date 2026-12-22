@@ -164,7 +164,8 @@ public:
     }
 
     std::string read_bytes(size_t len) {
-        if (pos_ + len > data_.size()) {
+        if (len == 0) return {};
+        if (len > remaining()) {
             fail("Unexpected end of Luau bytecode reading bytes");
             return {};
         }
@@ -174,7 +175,7 @@ public:
     }
 
     void skip(size_t len) {
-        if (pos_ + len > data_.size()) {
+        if (len > remaining()) {
             fail("Unexpected end of Luau bytecode skipping bytes");
             return;
         }
