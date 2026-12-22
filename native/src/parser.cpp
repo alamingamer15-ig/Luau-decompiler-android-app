@@ -103,6 +103,7 @@ public:
 
     bool ok() const { return ok_; }
     size_t pos() const { return pos_; }
+    size_t remaining() const { return data_.size() - pos_; }
     void seek(size_t p) { if (p <= data_.size()) pos_ = p; else fail("Seek out of bounds"); }
     const std::string& error() const { return err_; }
 
@@ -115,7 +116,7 @@ public:
     }
 
     uint32_t read_u32() {
-        if (pos_ + 4 > data_.size()) {
+        if (remaining() < 4) {
             fail("Unexpected end of Luau bytecode reading u32");
             return 0;
         }
@@ -126,7 +127,7 @@ public:
     }
 
     double read_f64() {
-        if (pos_ + 8 > data_.size()) {
+        if (remaining() < 8) {
             fail("Unexpected end of Luau bytecode reading double");
             return 0.0;
         }
@@ -137,7 +138,7 @@ public:
     }
 
     float read_f32() {
-        if (pos_ + 4 > data_.size()) {
+        if (remaining() < 4) {
             fail("Unexpected end of Luau bytecode reading float");
             return 0.0f;
         }
@@ -157,6 +158,10 @@ public:
             }
             uint8_t b = read_u8();
             if (!ok_) return 0;
+            if (shift == 28 && (b & 0xF0u) != 0) {
+                fail("32-bit varint overflow in Luau bytecode");
+                return 0;
+            }
             result |= static_cast<uint32_t>(b & 0x7Fu) << shift;
             shift += 7;
             if ((b & 0x80u) == 0) break;
@@ -165,7 +170,7 @@ public:
     }
 
     std::string read_bytes(size_t len) {
-        if (pos_ + len > data_.size()) {
+        if (len > remaining()) {
             fail("Unexpected end of Luau bytecode reading bytes");
             return {};
         }
@@ -175,7 +180,7 @@ public:
     }
 
     void skip(size_t len) {
-        if (pos_ + len > data_.size()) {
+        if (len > remaining()) {
             fail("Unexpected end of Luau bytecode skipping bytes");
             return;
         }
@@ -240,6 +245,10 @@ ParseResult parse_luau_bytecode(std::span<const uint8_t> data) {
     // String table
     uint32_t string_count = r.read_varint();
     if (!r.ok()) { res.error = r.error(); return res; }
+    if (string_count > r.remaining()) {
+        res.error = "String table count exceeds remaining bytecode";
+        return res;
+    }
     std::vector<std::string> strings;
     strings.reserve(string_count);
     for (uint32_t i = 0; i < string_count && r.ok(); ++i) {
@@ -259,6 +268,10 @@ ParseResult parse_luau_bytecode(std::span<const uint8_t> data) {
     // Prototypes
     uint32_t proto_count = r.read_varint();
     if (!r.ok()) { res.error = r.error(); return res; }
+    if (proto_count == 0 || proto_count > r.remaining()) {
+        res.error = "Invalid or unreasonable Luau prototype count";
+        return res;
+    }
     std::vector<Proto> protos(proto_count);
 
     // Track child proto indices for linking after all protos are parsed
@@ -285,6 +298,10 @@ ParseResult parse_luau_bytecode(std::span<const uint8_t> data) {
 
         // Instructions
         uint32_t sizecode = r.read_varint();
+        if (sizecode > r.remaining() / 4) {
+            r.fail("Instruction count exceeds remaining bytecode");
+            break;
+        }
         p.sizecode = sizecode;
         p.code.resize(sizecode);
         for (uint32_t j = 0; j < sizecode && r.ok(); ++j) {
@@ -293,6 +310,10 @@ ParseResult parse_luau_bytecode(std::span<const uint8_t> data) {
 
         // Constants
         uint32_t sizek = r.read_varint();
+        if (sizek > r.remaining()) {
+            r.fail("Constant count exceeds remaining bytecode");
+            break;
+        }
         p.constants.resize(sizek);
         for (uint32_t j = 0; j < sizek && r.ok(); ++j) {
             uint8_t tag = r.read_u8();
@@ -361,6 +382,10 @@ ParseResult parse_luau_bytecode(std::span<const uint8_t> data) {
 
         // Child prototypes (indices into flat protos table)
         uint32_t sizep = r.read_varint();
+        if (sizep > r.remaining()) {
+            r.fail("Child prototype count exceeds remaining bytecode");
+            break;
+        }
         p.sizep = sizep;
         child_indices[i].reserve(sizep);
         for (uint32_t j = 0; j < sizep && r.ok(); ++j) {
@@ -375,6 +400,10 @@ ParseResult parse_luau_bytecode(std::span<const uint8_t> data) {
         uint8_t has_lineinfo = r.read_u8();
         if (has_lineinfo && r.ok()) {
             uint8_t linegaplog2 = r.read_u8();
+            if (linegaplog2 > 31) {
+                r.fail("Invalid Luau line info gap");
+                break;
+            }
             uint32_t intervals = (sizecode == 0) ? 0 : (((sizecode - 1) >> linegaplog2) + 1);
             r.skip(sizecode);               // lineinfo deltas
             r.skip(size_t(intervals) * 4);  // abslineinfo
@@ -384,6 +413,10 @@ ParseResult parse_luau_bytecode(std::span<const uint8_t> data) {
         uint8_t has_debuginfo = r.read_u8();
         if (has_debuginfo && r.ok()) {
             uint32_t sizelocvars = r.read_varint();
+            if (sizelocvars > r.remaining() / 4) {
+                r.fail("Local variable count exceeds remaining bytecode");
+                break;
+            }
             p.locals.reserve(sizelocvars);
             for (uint32_t j = 0; j < sizelocvars && r.ok(); ++j) {
                 LocVar lv;
@@ -424,6 +457,38 @@ ParseResult parse_luau_bytecode(std::span<const uint8_t> data) {
     if (!r.ok() || main_id >= proto_count) {
         res.error = r.ok() ? "Invalid main proto ID in Luau bytecode" : r.error();
         return res;
+    }
+
+    // Validate child indices and reject cycles/deep graphs before recursive expansion.
+    std::vector<uint8_t> visit_state(proto_count, 0);
+    std::vector<uint32_t> parent_count(proto_count, 0);
+    for (const auto& kids : child_indices) {
+        for (uint32_t kid : kids) {
+            if (kid >= proto_count) {
+                res.error = "Child prototype index is out of range";
+                return res;
+            }
+            if (++parent_count[kid] > 1) {
+                res.error = "Prototype is referenced by multiple parents";
+                return res;
+            }
+        }
+    }
+    auto validate_tree = [&](auto&& self, uint32_t id, unsigned depth) -> bool {
+        if (depth > 512 || visit_state[id] == 1) return false;
+        if (visit_state[id] == 2) return true;
+        visit_state[id] = 1;
+        for (uint32_t kid : child_indices[id]) {
+            if (!self(self, kid, depth + 1)) return false;
+        }
+        visit_state[id] = 2;
+        return true;
+    };
+    for (uint32_t id = 0; id < proto_count; ++id) {
+        if (!validate_tree(validate_tree, id, 0)) {
+            res.error = "Invalid or excessively deep Luau prototype graph";
+            return res;
+        }
     }
 
     // Build recursive proto tree, mapping flat proto IDs to local child indices.
