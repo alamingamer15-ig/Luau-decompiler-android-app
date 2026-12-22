@@ -440,6 +440,49 @@ std::string infer_var_name(
     return st.make_unique(candidate);
 }
 
+
+void collect_declared_locals_block(const Block& blk, std::set<std::string>& out) {
+    for (const auto& s : blk) {
+        std::visit([&](const auto& node) {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, StatLocal>) {
+                for (const auto& n : node.names) out.insert(n);
+            } else if constexpr (std::is_same_v<T, StatDo>) {
+                collect_declared_locals_block(node.body, out);
+            } else if constexpr (std::is_same_v<T, StatWhile>) {
+                collect_declared_locals_block(node.body, out);
+            } else if constexpr (std::is_same_v<T, StatRepeat>) {
+                collect_declared_locals_block(node.body, out);
+            } else if constexpr (std::is_same_v<T, StatIf>) {
+                for (const auto& [c, b] : node.branches) {
+                    (void)c;
+                    collect_declared_locals_block(b, out);
+                }
+                if (node.else_body) collect_declared_locals_block(*node.else_body, out);
+            } else if constexpr (std::is_same_v<T, StatNumFor>) {
+                out.insert(node.var);
+                collect_declared_locals_block(node.body, out);
+            } else if constexpr (std::is_same_v<T, StatGenFor>) {
+                for (const auto& v : node.vars) out.insert(v);
+                collect_declared_locals_block(node.body, out);
+            }
+        }, s.data);
+    }
+}
+
+std::unordered_map<std::string, std::string> filter_shadowed(
+    const std::unordered_map<std::string, std::string>& map,
+    const std::shared_ptr<FuncBody>& fn_body) {
+    if (map.empty() || !fn_body) return {};
+    std::set<std::string> shadowed(fn_body->params.begin(), fn_body->params.end());
+    collect_declared_locals_block(fn_body->body, shadowed);
+    std::unordered_map<std::string, std::string> out;
+    for (const auto& [k, v] : map) {
+        if (!shadowed.count(k)) out[k] = v;
+    }
+    return out;
+}
+
 void apply_rename_expr(ExprPtr& e, const std::unordered_map<std::string, std::string>& renames);
 
 void apply_rename_block(Block& blk, const std::unordered_map<std::string, std::string>& renames) {
@@ -513,15 +556,8 @@ void apply_rename_expr(ExprPtr& e, const std::unordered_map<std::string, std::st
             }
         } else if constexpr (std::is_same_v<T, ExprFunc>) {
             if (!node.body) return;
-            // Respect parameter shadowing inside nested functions.
-            std::unordered_map<std::string, std::string> filtered;
-            for (const auto& [k, v] : renames) {
-                bool shadowed = false;
-                for (const auto& p : node.body->params) {
-                    if (p == k) { shadowed = true; break; }
-                }
-                if (!shadowed) filtered[k] = v;
-            }
+            // Respect both parameter and local/loop-var shadowing inside nested functions.
+            auto filtered = filter_shadowed(renames, node.body);
             if (!filtered.empty()) {
                 apply_rename_block(node.body->body, filtered);
             }
@@ -539,22 +575,21 @@ void name_block(
 
     for (auto& s : blk) {
         if (auto* loc = std::get_if<StatLocal>(&s.data)) {
-            // Apply active renames to RHS expressions first.
-            for (auto& v : loc->values) apply_rename_expr(v, active_renames);
+            // Apply active renames to non-function RHS expressions first.
+            // Nested function bodies are renamed in their own lexical scope via name_block.
+            for (auto& v : loc->values) {
+                if (auto* fn = std::get_if<ExprFunc>(&v->data); fn && fn->body) {
+                    auto inner_renames = filter_shadowed(active_renames, fn->body);
+                    auto inner_paths = filter_shadowed(var_to_path, fn->body);
+                    name_block(fn->body->body, st, inner_renames, inner_paths);
+                } else {
+                    apply_rename_expr(v, active_renames);
+                }
+            }
 
             if (loc->names.size() == 1 && loc->values.size() == 1) {
                 std::string& old_name = loc->names[0];
-                // Recurse into any nested function body first (using current scope).
-                if (auto* fn = std::get_if<ExprFunc>(&loc->values[0]->data); fn && fn->body) {
-                    // Remove any param names from inner active renames.
-                    auto inner_renames = active_renames;
-                    auto inner_paths = var_to_path;
-                    for (const auto& p : fn->body->params) {
-                        inner_renames.erase(p);
-                        inner_paths.erase(p);
-                    }
-                    name_block(fn->body->body, st, inner_renames, inner_paths);
-                }
+                bool renamed = false;
                 if (is_generic_var_name(old_name)) {
                     std::string bound_path;
                     std::string new_name = infer_var_name(st, loc->values[0], var_to_path, bound_path);
@@ -564,7 +599,13 @@ void name_block(
                             var_to_path[new_name] = bound_path;
                         }
                         old_name = new_name;
+                        renamed = true;
                     }
+                }
+                if (!renamed) {
+                    // Fresh local declaration shadows any outer variable with the same name.
+                    active_renames.erase(old_name);
+                    var_to_path.erase(old_name);
                 }
             } else {
                 // Multi-name local declaration: do not let outer renames accidentally clobber freshly declared locals.
@@ -578,18 +619,13 @@ void name_block(
 
         if (auto* as = std::get_if<StatAssign>(&s.data)) {
             for (auto& e : as->lhs) apply_rename_expr(e, active_renames);
-            for (auto& e : as->rhs) apply_rename_expr(e, active_renames);
-
-            // Also support nested functions in assignment RHS.
             for (auto& e : as->rhs) {
                 if (auto* fn = std::get_if<ExprFunc>(&e->data); fn && fn->body) {
-                    auto inner_renames = active_renames;
-                    auto inner_paths = var_to_path;
-                    for (const auto& p : fn->body->params) {
-                        inner_renames.erase(p);
-                        inner_paths.erase(p);
-                    }
+                    auto inner_renames = filter_shadowed(active_renames, fn->body);
+                    auto inner_paths = filter_shadowed(var_to_path, fn->body);
                     name_block(fn->body->body, st, inner_renames, inner_paths);
+                } else {
+                    apply_rename_expr(e, active_renames);
                 }
             }
             continue;

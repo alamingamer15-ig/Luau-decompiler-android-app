@@ -384,8 +384,45 @@ struct DecompContext {
     std::vector<std::string> upvalue_names;
     std::unordered_map<Reg, std::string> debug_names;
     std::set<std::string> used_names;
+    mutable std::unordered_map<Reg, std::string> reg_names_cache;
+
+    void init_reg_names() {
+        std::set<std::string> forbidden(upvalue_names.begin(), upvalue_names.end());
+        uint32_t max_r = std::max<uint32_t>(proto.maxstacksize, proto.numparams) + 8;
+        // Reserve preferred names that do not collide with captured upvalues.
+        for (uint32_t r = 0; r <= max_r; ++r) {
+            auto it = debug_names.find(static_cast<Reg>(r));
+            if (it != debug_names.end() && is_lua_ident(it->second) && !forbidden.count(it->second)) {
+                reg_names_cache[static_cast<Reg>(r)] = it->second;
+                forbidden.insert(it->second);
+            } else if (r < proto.numparams) {
+                std::string p = "a" + std::to_string(r + 1);
+                if (!forbidden.count(p)) {
+                    reg_names_cache[static_cast<Reg>(r)] = p;
+                    forbidden.insert(p);
+                }
+            }
+        }
+        uint32_t next_idx = max_r + 1;
+        for (uint32_t r = 0; r <= max_r; ++r) {
+            if (reg_names_cache.count(static_cast<Reg>(r))) continue;
+            std::string cand = "v" + std::to_string(r);
+            if (!forbidden.count(cand)) {
+                reg_names_cache[static_cast<Reg>(r)] = cand;
+                forbidden.insert(cand);
+            } else {
+                while (forbidden.count("v" + std::to_string(next_idx))) ++next_idx;
+                cand = "v" + std::to_string(next_idx++);
+                reg_names_cache[static_cast<Reg>(r)] = cand;
+                forbidden.insert(cand);
+            }
+        }
+        used_names = std::move(forbidden);
+    }
 
     std::string reg_name(Reg r) const {
+        auto cit = reg_names_cache.find(r);
+        if (cit != reg_names_cache.end()) return cit->second;
         auto it = debug_names.find(r);
         if (it != debug_names.end() && is_lua_ident(it->second)) return it->second;
         if (r < proto.numparams) return "a" + std::to_string(r + 1);
@@ -451,6 +488,8 @@ void lift_block(
     LiftedBlock& out) {
 
     std::optional<PendingNamecall> pending_nc;
+    std::optional<Reg> last_multret_reg;
+    bool last_multret_is_vararg = false;
     std::unordered_map<Reg, std::vector<ExprPtr>> multret_calls;
 
     auto emit_assign = [&](Reg dst, ExprPtr rhs) {
@@ -553,7 +592,13 @@ void lift_block(
                         for (uint16_t i = 1; i < *op.nargs; ++i) {
                             args.push_back(ctx.reg_expr(op.args + i));
                         }
-                    } else {
+                    } else if (last_multret_reg && *last_multret_reg >= op.args) {
+                        for (Reg r = op.args + 1; r < *last_multret_reg; ++r) {
+                            args.push_back(ctx.reg_expr(r));
+                        }
+                        if (last_multret_is_vararg) args.push_back(Expr::vararg());
+                        else args.push_back(ctx.reg_expr(*last_multret_reg));
+                    } else if (last_multret_is_vararg) {
                         args.push_back(Expr::vararg());
                     }
                     call_expr = Expr::method(pending_nc->obj, pending_nc->method, std::move(args));
@@ -564,20 +609,28 @@ void lift_block(
                         for (uint16_t i = 0; i < *op.nargs; ++i) {
                             args.push_back(ctx.reg_expr(op.args + i));
                         }
-                    } else {
+                    } else if (last_multret_reg && *last_multret_reg >= op.args) {
+                        for (Reg r = op.args; r < *last_multret_reg; ++r) {
+                            args.push_back(ctx.reg_expr(r));
+                        }
+                        if (last_multret_is_vararg) args.push_back(Expr::vararg());
+                        else args.push_back(ctx.reg_expr(*last_multret_reg));
+                    } else if (last_multret_is_vararg) {
                         args.push_back(Expr::vararg());
                     }
                     call_expr = Expr::call(ctx.reg_expr(op.a), std::move(args));
                 }
 
-                if (!op.nret || *op.nret == 1) {
-                    if (op.nret && *op.nret == 0) {
-                        out.stmts.push_back(Stat::call(std::move(call_expr)));
-                    } else {
-                        emit_assign(op.a, std::move(call_expr));
-                    }
+                last_multret_reg.reset();
+                last_multret_is_vararg = false;
+                if (!op.nret) {
+                    emit_assign(op.a, std::move(call_expr));
+                    last_multret_reg = op.a;
+                    last_multret_is_vararg = false;
                 } else if (*op.nret == 0) {
                     out.stmts.push_back(Stat::call(std::move(call_expr)));
+                } else if (*op.nret == 1) {
+                    emit_assign(op.a, std::move(call_expr));
                 } else {
                     std::vector<ExprPtr> lhs;
                     for (uint16_t i = 0; i < *op.nret; ++i) {
@@ -586,8 +639,14 @@ void lift_block(
                     out.stmts.push_back(Stat::assign(std::move(lhs), {std::move(call_expr)}));
                 }
             } else if constexpr (std::is_same_v<T, InsVarArg>) {
-                if (!op.n || *op.n == 1) {
+                if (!op.n) {
                     emit_assign(op.a, Expr::vararg());
+                    last_multret_reg = op.a;
+                    last_multret_is_vararg = true;
+                } else if (*op.n == 1) {
+                    emit_assign(op.a, Expr::vararg());
+                    last_multret_reg.reset();
+                    last_multret_is_vararg = false;
                 } else if (*op.n > 1) {
                     std::vector<ExprPtr> lhs;
                     for (uint16_t i = 0; i < *op.n; ++i) lhs.push_back(ctx.reg_expr(op.a + i));
@@ -635,8 +694,18 @@ void lift_block(
                 for (uint16_t i = 0; i < *ret->n; ++i) {
                     vals.push_back(ctx.reg_expr(ret->a + i));
                 }
+            } else if (last_multret_reg && *last_multret_reg >= ret->a) {
+                for (Reg r = ret->a; r < *last_multret_reg; ++r) {
+                    vals.push_back(ctx.reg_expr(r));
+                }
+                if (last_multret_is_vararg) {
+                    vals.push_back(Expr::vararg());
+                } else {
+                    vals.push_back(ctx.reg_expr(*last_multret_reg));
+                }
             } else {
-                vals.push_back(Expr::vararg());
+                // No preceding vararg multret; return the register directly rather than fabricating `...`.
+                vals.push_back(ctx.reg_expr(ret->a));
             }
             out.stmts.push_back(Stat::ret(std::move(vals)));
         } else if (const auto* fp = std::get_if<InsForPrep>(&tins)) {
@@ -2308,7 +2377,7 @@ std::shared_ptr<FuncBody> decompile_proto(
     fb->has_vararg = (proto.is_vararg != 0);
     fb->debug_name = proto.debug_name;
 
-    DecompContext ctx{proto, upnames, {}, {}};
+    DecompContext ctx{proto, upnames, {}, {}, {}};
     for (const auto& lv : proto.locals) {
         if (lv.reg && !lv.name.empty() && is_lua_ident(lv.name)) {
             if (ctx.debug_names.find(*lv.reg) == ctx.debug_names.end()) {
@@ -2316,6 +2385,7 @@ std::shared_ptr<FuncBody> decompile_proto(
             }
         }
     }
+    ctx.init_reg_names();
 
     for (uint8_t p = 0; p < proto.numparams; ++p) {
         fb->params.push_back(ctx.reg_name(p));

@@ -80,6 +80,7 @@ constexpr uint32_t OP_IDIVK = 82;
 constexpr uint32_t OP_GETUDATAKS = 83;
 constexpr uint32_t OP_SETUDATAKS = 84;
 constexpr uint32_t OP_NAMECALLUDATA = 85;
+constexpr uint32_t OP_CALLFB = 87;
 constexpr uint32_t OP_FASTPCALL = 89;
 
 constexpr size_t INVALID_PC = std::numeric_limits<size_t>::max();
@@ -210,7 +211,7 @@ Decoded decode_luau_ir(const Proto& proto) {
             ins[pc] = InsSelfOp{a, static_cast<Reg>(b), Rk::k(aux)};
         } else if (op == OP_NAMECALLUDATA) {
             ins[pc] = InsSelfOp{a, static_cast<Reg>(b), Rk::k(aux & 0xFFFFu)};
-        } else if (op == OP_CALL) {
+        } else if (op == OP_CALL || op == OP_CALLFB) {
             ins[pc] = InsCall{a, static_cast<Reg>(a + 1), opt_count(b), opt_count(c)};
         } else if (op == OP_RETURN) {
             ins[pc] = InsReturn{a, opt_count(b)};
