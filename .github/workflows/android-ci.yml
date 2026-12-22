@@ -20,6 +20,8 @@ jobs:
   build:
     name: Build APKs
     runs-on: ubuntu-latest
+    env:
+      HAS_SIGNING_KEY: ${{ env.HAS_SIGNING_KEY == 'true' }}
 
     steps:
       - name: Check out source
@@ -69,7 +71,7 @@ jobs:
           printf '%s' "$ANDROID_DEV_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/signing/release.keystore"
           chmod 600 "$RUNNER_TEMP/signing/release.keystore"
 
-          KEY_ALIAS="$(keytool -list -keystore "$RUNNER_TEMP/signing/release.keystore" -storepass '' 2>/dev/null | sed -n 's/^Alias name: //p' | head -n 1)"
+          KEY_ALIAS="$(keytool -list -v -keystore "$RUNNER_TEMP/signing/release.keystore" -storepass '' 2>/dev/null | sed -n 's/^Alias name: //p' | head -n 1)"
           if [ -z "$KEY_ALIAS" ]; then
             echo "Could not read a key alias from the passwordless keystore."
             exit 1
