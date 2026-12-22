@@ -13,7 +13,6 @@ namespace luau_dec {
 struct Expr;
 struct Stat;
 struct FuncBody;
-struct TableField;
 
 using ExprPtr = std::shared_ptr<Expr>;
 using Block = std::vector<Stat>;

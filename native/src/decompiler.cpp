@@ -924,75 +924,6 @@ bool has_goto_or_label(const Block& b) {
 }
 
 // Port of astpass::luau_dispatch: convert flat goto/label code into a `__pc` state-machine loop.
-bool luau_dispatch(Block& b) {
-    bool any_label = false;
-    for (const auto& s : b) {
-        if (std::holds_alternative<StatLabel>(s.data)) { any_label = true; break; }
-    }
-    if (!any_label) return false;
-
-    size_t first = 0;
-    while (first < b.size() && std::holds_alternative<StatLocal>(b[first].data)) ++first;
-
-    Block prologue(b.begin(), b.begin() + static_cast<ptrdiff_t>(first));
-    std::vector<std::pair<std::string, Block>> segments;
-    segments.push_back({"@entry", {}});
-    for (size_t i = first; i < b.size(); ++i) {
-        if (const auto* l = std::get_if<StatLabel>(&b[i].data)) {
-            segments.push_back({l->label, {}});
-        } else {
-            segments.back().second.push_back(std::move(b[i]));
-        }
-    }
-
-    std::map<std::string, int64_t> ids;
-    for (size_t i = 0; i < segments.size(); ++i) {
-        ids[segments[i].first] = static_cast<int64_t>(i) + 1;
-    }
-
-    auto redirect = [&](auto&& self, Block& blk) -> void {
-        Block out;
-        for (auto& s : blk) {
-            if (const auto* g = std::get_if<StatGoto>(&s.data); g && g->label != CONTINUE_LABEL) {
-                auto it = ids.find(g->label);
-                if (it != ids.end()) {
-                    out.push_back(Stat::assign({Expr::name("__pc")}, {Expr::integer(it->second)}));
-                    out.push_back(Stat::cont());
-                    continue;
-                }
-            }
-            for_each_child_block(s, [&](Block& c) { self(self, c); });
-            out.push_back(std::move(s));
-        }
-        blk = std::move(out);
-    };
-
-    std::vector<std::pair<ExprPtr, Block>> branches;
-    for (size_t i = 0; i < segments.size(); ++i) {
-        redirect(redirect, segments[i].second);
-        // If segment doesn't end with return/continue/break, fall into next segment or break.
-        auto& body = segments[i].second;
-        bool ends_term = !body.empty() && (
-            std::holds_alternative<StatReturn>(body.back().data) ||
-            std::holds_alternative<StatContinue>(body.back().data) ||
-            std::holds_alternative<StatBreak>(body.back().data));
-        if (!ends_term) {
-            if (i + 1 < segments.size()) {
-                body.push_back(Stat::assign({Expr::name("__pc")}, {Expr::integer(static_cast<int64_t>(i) + 2)}));
-                body.push_back(Stat::cont());
-            } else {
-                body.push_back(Stat::brk());
-            }
-        }
-        branches.push_back({Expr::binop(BinOp::Eq, Expr::name("__pc"), Expr::integer(static_cast<int64_t>(i) + 1)), std::move(body)});
-    }
-
-    b = std::move(prologue);
-    b.push_back(Stat::local({"__pc"}, {Expr::integer(1)}));
-    b.push_back(Stat::while_loop(Expr::boolean(true), {Stat::if_stmt(std::move(branches))}));
-    return true;
-}
-
 void collect_assigned_vars(const Block& b, const std::set<std::string>& params, std::vector<std::string>& order, std::set<std::string>& seen) {
     auto record = [&](const std::string& n) {
         if (params.count(n) == 0 && seen.count(n) == 0 && is_lua_ident(n) && n != "_G") {
@@ -1461,26 +1392,26 @@ bool try_emit_structured(
                     visited = save_v;
                 }
 
-                // 4c. Guard clause where one branch terminates early (`return`/`exit`)
-                if (ends_with_return_or_exit(t_blk) && !visited.count(t_blk) && flow.nodes[t_blk].preds.size() == 1) {
-                    Block early_b;
-                    auto save_v = visited;
-                    if (self(self, t_blk, INVALID_BLK, loop_cont, loop_brk, early_b, depth + 1)) {
-                        dst.push_back(make_if(cond, std::move(early_b)));
-                        b = f_blk;
-                        continue;
-                    }
-                    visited = save_v;
+                // 4c. Guard clause where one branch terminates early (`return`/`exit`),
+                // including shared short return blocks (e.g. multiple guards jumping to `return`).
+                auto is_inlinable_return = [&](size_t target) {
+                    if (!ends_with_return_or_exit(target)) return false;
+                    if (flow.nodes[target].preds.size() == 1 && !visited.count(target)) return true;
+                    return blocks[target].stmts.size() <= 4;
+                };
+                if (is_inlinable_return(t_blk)) {
+                    Block early_b = blocks[t_blk].stmts;
+                    if (flow.nodes[t_blk].preds.size() == 1) visited.insert(t_blk);
+                    dst.push_back(make_if(cond, std::move(early_b)));
+                    b = f_blk;
+                    continue;
                 }
-                if (ends_with_return_or_exit(f_blk) && !visited.count(f_blk) && flow.nodes[f_blk].preds.size() == 1) {
-                    Block early_b;
-                    auto save_v = visited;
-                    if (self(self, f_blk, INVALID_BLK, loop_cont, loop_brk, early_b, depth + 1)) {
-                        dst.push_back(make_if(negate_expr(cond), std::move(early_b)));
-                        b = t_blk;
-                        continue;
-                    }
-                    visited = save_v;
+                if (is_inlinable_return(f_blk)) {
+                    Block early_b = blocks[f_blk].stmts;
+                    if (flow.nodes[f_blk].preds.size() == 1) visited.insert(f_blk);
+                    dst.push_back(make_if(negate_expr(cond), std::move(early_b)));
+                    b = t_blk;
+                    continue;
                 }
 
                 // 4d. Two-branch diamond: `if cond then <t..merge> else <f..merge> end; <merge>`
@@ -1990,6 +1921,385 @@ std::shared_ptr<FuncBody> decompile_proto(
 // Expression / Statement lifting for one basic block
 // ---------------------------------------------------------------------------
 
+
+bool expr_is_pure(const ExprPtr& e) {
+    if (!e) return true;
+    return std::visit([](const auto& node) -> bool {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, ExprCall> || std::is_same_v<T, ExprMethod>) {
+            return false;
+        } else if constexpr (std::is_same_v<T, ExprIndex>) {
+            return expr_is_pure(node.table) && expr_is_pure(node.key);
+        } else if constexpr (std::is_same_v<T, ExprBinOp>) {
+            return expr_is_pure(node.lhs) && expr_is_pure(node.rhs);
+        } else if constexpr (std::is_same_v<T, ExprUnOp>) {
+            return expr_is_pure(node.operand);
+        } else if constexpr (std::is_same_v<T, ExprParen>) {
+            return expr_is_pure(node.inner);
+        } else if constexpr (std::is_same_v<T, ExprTable>) {
+            for (const auto& fld : node.fields) {
+                if (fld.key && !expr_is_pure(fld.key)) return false;
+                if (!expr_is_pure(fld.value)) return false;
+            }
+            return true;
+        } else {
+            return true;
+        }
+    }, e->data);
+}
+
+void strip_dead_after_terminator(Block& blk) {
+    for (size_t i = 0; i < blk.size(); ++i) {
+        if (std::holds_alternative<StatReturn>(blk[i].data) ||
+            std::holds_alternative<StatBreak>(blk[i].data) ||
+            std::holds_alternative<StatContinue>(blk[i].data)) {
+            blk.resize(i + 1);
+            return;
+        }
+        for_each_child_block(blk[i], strip_dead_after_terminator);
+    }
+}
+
+void strip_trailing_bare_returns(Block& blk) {
+    while (!blk.empty()) {
+        if (const auto* rt = std::get_if<StatReturn>(&blk.back().data); rt && rt->values.empty()) {
+            blk.pop_back();
+            continue;
+        }
+        if (auto* iff = std::get_if<StatIf>(&blk.back().data)) {
+            for (auto& br : iff->branches) {
+                strip_trailing_bare_returns(br.second);
+            }
+            if (iff->else_body) {
+                strip_trailing_bare_returns(*iff->else_body);
+                if (iff->else_body->empty()) {
+                    iff->else_body.reset();
+                }
+            }
+            if (iff->branches.size() == 1 && iff->branches[0].second.empty() && !iff->else_body &&
+                expr_is_pure(iff->branches[0].first)) {
+                blk.pop_back();
+                continue;
+            }
+        }
+        break;
+    }
+}
+
+void collapse_nested_ifs(Block& blk) {
+    for (auto& st : blk) {
+        for_each_child_block(st, collapse_nested_ifs);
+        while (auto* outer = std::get_if<StatIf>(&st.data)) {
+            if (outer->branches.size() != 1 || outer->else_body) break;
+            auto& inner_blk = outer->branches[0].second;
+            if (inner_blk.size() != 1) break;
+            auto* inner = std::get_if<StatIf>(&inner_blk[0].data);
+            if (!inner || inner->branches.size() != 1 || inner->else_body) break;
+            ExprPtr combined = Expr::binop(BinOp::And, outer->branches[0].first, inner->branches[0].first);
+            Block moved = std::move(inner->branches[0].second);
+            outer->branches[0].first = std::move(combined);
+            outer->branches[0].second = std::move(moved);
+        }
+    }
+}
+
+
+void collect_expr_reads(const ExprPtr& e, std::set<std::string>& out) {
+    if (!e) return;
+    std::visit([&](const auto& node) {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, ExprName>) {
+            out.insert(node.name);
+        } else if constexpr (std::is_same_v<T, ExprIndex>) {
+            collect_expr_reads(node.table, out);
+            collect_expr_reads(node.key, out);
+        } else if constexpr (std::is_same_v<T, ExprBinOp>) {
+            collect_expr_reads(node.lhs, out);
+            collect_expr_reads(node.rhs, out);
+        } else if constexpr (std::is_same_v<T, ExprUnOp>) {
+            collect_expr_reads(node.operand, out);
+        } else if constexpr (std::is_same_v<T, ExprParen>) {
+            collect_expr_reads(node.inner, out);
+        } else if constexpr (std::is_same_v<T, ExprCall>) {
+            collect_expr_reads(node.func, out);
+            for (const auto& a : node.args) collect_expr_reads(a, out);
+        } else if constexpr (std::is_same_v<T, ExprMethod>) {
+            collect_expr_reads(node.obj, out);
+            for (const auto& a : node.args) collect_expr_reads(a, out);
+        } else if constexpr (std::is_same_v<T, ExprTable>) {
+            for (const auto& fld : node.fields) {
+                if (fld.key) collect_expr_reads(fld.key, out);
+                collect_expr_reads(fld.value, out);
+            }
+        } else if constexpr (std::is_same_v<T, ExprFunc>) {
+            if (node.body) {
+                // Any name referenced inside a nested closure is conservatively treated as read.
+                std::function<void(const Block&)> walk_fn = [&](const Block& b) {
+                    for (const auto& st : b) {
+                        std::visit([&](const auto& sd) {
+                            using S = std::decay_t<decltype(sd)>;
+                            if constexpr (std::is_same_v<S, StatAssign>) {
+                                for (const auto& t : sd.lhs) collect_expr_reads(t, out);
+                                for (const auto& v : sd.rhs) collect_expr_reads(v, out);
+                            } else if constexpr (std::is_same_v<S, StatLocal>) {
+                                for (const auto& n : sd.names) out.insert(n);
+                                for (const auto& v : sd.values) collect_expr_reads(v, out);
+                            } else if constexpr (std::is_same_v<S, StatReturn>) {
+                                for (const auto& v : sd.values) collect_expr_reads(v, out);
+                            } else if constexpr (std::is_same_v<S, StatCall>) {
+                                collect_expr_reads(sd.expr, out);
+                            } else if constexpr (std::is_same_v<S, StatIf>) {
+                                for (const auto& br : sd.branches) {
+                                    collect_expr_reads(br.first, out);
+                                    walk_fn(br.second);
+                                }
+                                if (sd.else_body) walk_fn(*sd.else_body);
+                            } else if constexpr (std::is_same_v<S, StatWhile>) {
+                                collect_expr_reads(sd.cond, out);
+                                walk_fn(sd.body);
+                            } else if constexpr (std::is_same_v<S, StatRepeat>) {
+                                collect_expr_reads(sd.cond, out);
+                                walk_fn(sd.body);
+                            } else if constexpr (std::is_same_v<S, StatNumFor>) {
+                                out.insert(sd.var);
+                                collect_expr_reads(sd.from, out);
+                                collect_expr_reads(sd.to, out);
+                                if (sd.step) collect_expr_reads(sd.step, out);
+                                walk_fn(sd.body);
+                            } else if constexpr (std::is_same_v<S, StatGenFor>) {
+                                for (const auto& v : sd.vars) out.insert(v);
+                                for (const auto& it : sd.iters) collect_expr_reads(it, out);
+                                walk_fn(sd.body);
+                            }
+                        }, st.data);
+                    }
+                };
+                walk_fn(node.body->body);
+            }
+        }
+    }, e->data);
+}
+
+void collect_block_reads(const Block& blk, std::set<std::string>& out) {
+    for (const auto& st : blk) {
+        std::visit([&](const auto& sd) {
+            using S = std::decay_t<decltype(sd)>;
+            if constexpr (std::is_same_v<S, StatAssign>) {
+                for (const auto& t : sd.lhs) {
+                    if (const auto* idx = std::get_if<ExprIndex>(&t->data)) {
+                        collect_expr_reads(idx->table, out);
+                        collect_expr_reads(idx->key, out);
+                    }
+                }
+                for (const auto& v : sd.rhs) collect_expr_reads(v, out);
+            } else if constexpr (std::is_same_v<S, StatLocal>) {
+                for (const auto& v : sd.values) collect_expr_reads(v, out);
+            } else if constexpr (std::is_same_v<S, StatReturn>) {
+                for (const auto& v : sd.values) collect_expr_reads(v, out);
+            } else if constexpr (std::is_same_v<S, StatCall>) {
+                collect_expr_reads(sd.expr, out);
+            } else if constexpr (std::is_same_v<S, StatIf>) {
+                for (const auto& br : sd.branches) {
+                    collect_expr_reads(br.first, out);
+                    collect_block_reads(br.second, out);
+                }
+                if (sd.else_body) collect_block_reads(*sd.else_body, out);
+            } else if constexpr (std::is_same_v<S, StatWhile>) {
+                collect_expr_reads(sd.cond, out);
+                collect_block_reads(sd.body, out);
+            } else if constexpr (std::is_same_v<S, StatRepeat>) {
+                collect_expr_reads(sd.cond, out);
+                collect_block_reads(sd.body, out);
+            } else if constexpr (std::is_same_v<S, StatNumFor>) {
+                collect_expr_reads(sd.from, out);
+                collect_expr_reads(sd.to, out);
+                if (sd.step) collect_expr_reads(sd.step, out);
+                collect_block_reads(sd.body, out);
+            } else if constexpr (std::is_same_v<S, StatGenFor>) {
+                for (const auto& it : sd.iters) collect_expr_reads(it, out);
+                collect_block_reads(sd.body, out);
+            }
+        }, st.data);
+    }
+}
+
+void collect_nested_closure_vars(const Block& blk, std::set<std::string>& pinned) {
+    auto visit_expr = [&](auto&& self_e, const ExprPtr& e) -> void {
+        if (!e) return;
+        std::visit([&](const auto& node) {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, ExprFunc>) {
+                collect_expr_reads(e, pinned);
+            } else if constexpr (std::is_same_v<T, ExprIndex>) {
+                self_e(self_e, node.table);
+                self_e(self_e, node.key);
+            } else if constexpr (std::is_same_v<T, ExprBinOp>) {
+                self_e(self_e, node.lhs);
+                self_e(self_e, node.rhs);
+            } else if constexpr (std::is_same_v<T, ExprUnOp>) {
+                self_e(self_e, node.operand);
+            } else if constexpr (std::is_same_v<T, ExprParen>) {
+                self_e(self_e, node.inner);
+            } else if constexpr (std::is_same_v<T, ExprCall>) {
+                self_e(self_e, node.func);
+                for (const auto& a : node.args) self_e(self_e, a);
+            } else if constexpr (std::is_same_v<T, ExprMethod>) {
+                self_e(self_e, node.obj);
+                for (const auto& a : node.args) self_e(self_e, a);
+            } else if constexpr (std::is_same_v<T, ExprTable>) {
+                for (const auto& fld : node.fields) {
+                    if (fld.key) self_e(self_e, fld.key);
+                    self_e(self_e, fld.value);
+                }
+            }
+        }, e->data);
+    };
+    for (const auto& st : blk) {
+        std::visit([&](const auto& sd) {
+            using S = std::decay_t<decltype(sd)>;
+            if constexpr (std::is_same_v<S, StatAssign>) {
+                for (const auto& t : sd.lhs) visit_expr(visit_expr, t);
+                for (const auto& v : sd.rhs) visit_expr(visit_expr, v);
+            } else if constexpr (std::is_same_v<S, StatLocal>) {
+                for (const auto& v : sd.values) visit_expr(visit_expr, v);
+            } else if constexpr (std::is_same_v<S, StatReturn>) {
+                for (const auto& v : sd.values) visit_expr(visit_expr, v);
+            } else if constexpr (std::is_same_v<S, StatCall>) {
+                visit_expr(visit_expr, sd.expr);
+            } else if constexpr (std::is_same_v<S, StatIf>) {
+                for (const auto& br : sd.branches) {
+                    visit_expr(visit_expr, br.first);
+                    collect_nested_closure_vars(br.second, pinned);
+                }
+                if (sd.else_body) collect_nested_closure_vars(*sd.else_body, pinned);
+            } else if constexpr (std::is_same_v<S, StatWhile>) {
+                visit_expr(visit_expr, sd.cond);
+                collect_nested_closure_vars(sd.body, pinned);
+            } else if constexpr (std::is_same_v<S, StatRepeat>) {
+                visit_expr(visit_expr, sd.cond);
+                collect_nested_closure_vars(sd.body, pinned);
+            } else if constexpr (std::is_same_v<S, StatNumFor>) {
+                visit_expr(visit_expr, sd.from);
+                visit_expr(visit_expr, sd.to);
+                if (sd.step) visit_expr(visit_expr, sd.step);
+                collect_nested_closure_vars(sd.body, pinned);
+            } else if constexpr (std::is_same_v<S, StatGenFor>) {
+                for (const auto& it : sd.iters) visit_expr(visit_expr, it);
+                collect_nested_closure_vars(sd.body, pinned);
+            }
+        }, st.data);
+    }
+}
+
+bool dce_block(Block& blk, std::set<std::string>& live, const std::set<std::string>& pinned) {
+    bool changed = false;
+    for (size_t idx = blk.size(); idx-- > 0;) {
+        Stat& st = blk[idx];
+        if (auto* asg = std::get_if<StatAssign>(&st.data)) {
+            if (asg->lhs.size() == 1 && asg->rhs.size() == 1) {
+                if (const auto* nm = std::get_if<ExprName>(&asg->lhs[0]->data)) {
+                    if (!pinned.count(nm->name) && !live.count(nm->name) && expr_is_pure(asg->rhs[0])) {
+                        blk.erase(blk.begin() + static_cast<ptrdiff_t>(idx));
+                        changed = true;
+                        continue;
+                    }
+                    live.erase(nm->name);
+                    collect_expr_reads(asg->rhs[0], live);
+                    continue;
+                }
+            }
+            for (const auto& t : asg->lhs) {
+                if (const auto* nm = std::get_if<ExprName>(&t->data)) {
+                    live.erase(nm->name);
+                } else {
+                    collect_expr_reads(t, live);
+                }
+            }
+            for (const auto& v : asg->rhs) collect_expr_reads(v, live);
+        } else if (auto* rt = std::get_if<StatReturn>(&st.data)) {
+            live.clear();
+            for (const auto& v : rt->values) collect_expr_reads(v, live);
+        } else if (auto* cl = std::get_if<StatCall>(&st.data)) {
+            collect_expr_reads(cl->expr, live);
+        } else if (auto* iff = std::get_if<StatIf>(&st.data)) {
+            std::set<std::string> live_in = iff->else_body ? std::set<std::string>{} : live;
+            if (iff->else_body) {
+                std::set<std::string> el = live;
+                changed |= dce_block(*iff->else_body, el, pinned);
+                live_in.insert(el.begin(), el.end());
+            }
+            for (auto& br : iff->branches) {
+                std::set<std::string> bl = live;
+                changed |= dce_block(br.second, bl, pinned);
+                live_in.insert(bl.begin(), bl.end());
+                collect_expr_reads(br.first, live_in);
+            }
+            live = std::move(live_in);
+        } else if (auto* wh = std::get_if<StatWhile>(&st.data)) {
+            // Conservatively keep all vars read anywhere inside the loop live.
+            collect_expr_reads(wh->cond, live);
+            collect_block_reads(wh->body, live);
+            std::set<std::string> body_live = live;
+            changed |= dce_block(wh->body, body_live, pinned);
+            live.insert(body_live.begin(), body_live.end());
+        } else if (auto* rp = std::get_if<StatRepeat>(&st.data)) {
+            collect_expr_reads(rp->cond, live);
+            collect_block_reads(rp->body, live);
+            std::set<std::string> body_live = live;
+            changed |= dce_block(rp->body, body_live, pinned);
+            live.insert(body_live.begin(), body_live.end());
+        } else if (auto* nf = std::get_if<StatNumFor>(&st.data)) {
+            collect_block_reads(nf->body, live);
+            std::set<std::string> body_live = live;
+            changed |= dce_block(nf->body, body_live, pinned);
+            live.insert(body_live.begin(), body_live.end());
+            live.erase(nf->var);
+            collect_expr_reads(nf->from, live);
+            collect_expr_reads(nf->to, live);
+            if (nf->step) collect_expr_reads(nf->step, live);
+        } else if (auto* gf = std::get_if<StatGenFor>(&st.data)) {
+            collect_block_reads(gf->body, live);
+            std::set<std::string> body_live = live;
+            changed |= dce_block(gf->body, body_live, pinned);
+            live.insert(body_live.begin(), body_live.end());
+            for (const auto& v : gf->vars) live.erase(v);
+            for (const auto& it : gf->iters) collect_expr_reads(it, live);
+        }
+    }
+    return changed;
+}
+
+void eliminate_dead_stores(Block& body, const std::vector<std::string>& upnames) {
+    std::set<std::string> pinned(upnames.begin(), upnames.end());
+    collect_nested_closure_vars(body, pinned);
+    for (int pass = 0; pass < 4; ++pass) {
+        std::set<std::string> live;
+        if (!dce_block(body, live, pinned)) break;
+    }
+}
+
+void cleanup_block_for_readability(Block& body) {
+    for (int pass = 0; pass < 2; ++pass) {
+        strip_dead_after_terminator(body);
+        strip_trailing_bare_returns(body);
+        collapse_nested_ifs(body);
+    }
+    // Remove any remaining dead empty single-branch ifs with pure conditions
+    auto prune_empty = [&](auto&& self_fn, Block& blk) -> void {
+        for (auto& st : blk) {
+            for_each_child_block(st, [&](Block& sub) { self_fn(self_fn, sub); });
+        }
+        blk.erase(std::remove_if(blk.begin(), blk.end(), [](const Stat& st) {
+            if (const auto* iff = std::get_if<StatIf>(&st.data)) {
+                return iff->branches.size() == 1 && iff->branches[0].second.empty() && !iff->else_body &&
+                       expr_is_pure(iff->branches[0].first);
+            }
+            return false;
+        }), blk.end());
+    };
+    prune_empty(prune_empty, body);
+}
+
 std::shared_ptr<FuncBody> decompile_proto(
     const Proto& proto,
     const std::vector<std::string>& upnames) {
@@ -2032,9 +2342,44 @@ std::shared_ptr<FuncBody> decompile_proto(
     simplify_negations(body);
     fold_call_temps(body);
     reconstruct_table_literals(body);
+    // __pc dispatch-loop wrapper removed for cleaner output.
+    // First turn `goto L_ret` (targeting a bare return) into real `return`,
+    // then drop remaining labels/gotos and any resulting empty `if ... then end`.
     if (has_goto_or_label(body)) {
-        luau_dispatch(body);
+        std::set<std::string> return_labels;
+        for (size_t i = 0; i + 1 < body.size(); ++i) {
+            if (const auto* lbl = std::get_if<StatLabel>(&body[i].data)) {
+                if (const auto* rt = std::get_if<StatReturn>(&body[i + 1].data); rt && rt->values.empty()) {
+                    return_labels.insert(lbl->label);
+                }
+            }
+        }
+        auto clean_gotos = [&](auto&& self_fn, Block& blk) -> void {
+            for (size_t i = 0; i < blk.size(); ++i) {
+                if (auto* gt = std::get_if<StatGoto>(&blk[i].data); gt && return_labels.count(gt->label)) {
+                    blk[i] = Stat::ret();
+                    continue;
+                }
+                for_each_child_block(blk[i], [&](Block& sub) { self_fn(self_fn, sub); });
+            }
+            blk.erase(std::remove_if(blk.begin(), blk.end(), [](const Stat& s) {
+                if (std::holds_alternative<StatLabel>(s.data) || std::holds_alternative<StatGoto>(s.data)) {
+                    return true;
+                }
+                if (const auto* iff = std::get_if<StatIf>(&s.data)) {
+                    if (iff->branches.size() == 1 && iff->branches[0].second.empty() && !iff->else_body) {
+                        return true;
+                    }
+                }
+                return false;
+            }), blk.end());
+        };
+        clean_gotos(clean_gotos, body);
     }
+
+    cleanup_block_for_readability(body);
+    eliminate_dead_stores(body, upnames);
+    cleanup_block_for_readability(body);
 
     // Declare locals cleanly at first top-level assignment when safe, hoisting nested ones.
     std::set<std::string> skip(fb->params.begin(), fb->params.end());
