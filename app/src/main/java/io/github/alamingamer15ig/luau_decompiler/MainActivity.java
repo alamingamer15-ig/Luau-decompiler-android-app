@@ -244,7 +244,7 @@ public class MainActivity extends Activity {
     private void showOutputViewer() {
         String content = decompiledOutput;
         if (content == null || content.isEmpty()) {
-            content = "-- No decompiled output yet.\\n"
+            content = "-- No decompiled output yet.\n"
                     + "-- Decompile a bytecode file first.";
         }
 
@@ -403,6 +403,15 @@ public class MainActivity extends Activity {
 
         Uri uri = data.getData();
         if (requestCode == REQUEST_OPEN_FILE) {
+            int grantedFlags = data.getFlags()
+                    & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            if ((grantedFlags & Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0) {
+                try {
+                    getContentResolver().takePersistableUriPermission(uri, grantedFlags);
+                } catch (SecurityException ignored) {
+                    // The provider may grant only temporary access; the current selection remains usable.
+                }
+            }
             selectedFile = uri;
             selectedFileName = getDisplayName(uri);
             selectedFileView.setText(selectedFileName);
