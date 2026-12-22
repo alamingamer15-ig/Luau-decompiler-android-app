@@ -21,7 +21,7 @@ jobs:
     name: Build APKs
     runs-on: ubuntu-latest
     env:
-      HAS_SIGNING_KEY: ${{ env.HAS_SIGNING_KEY == 'true' }}
+      HAS_SIGNING_KEY: ${{ secrets.ANDROID_DEV_KEYSTORE_BASE64 != '' }}
 
     steps:
       - name: Check out source
@@ -62,7 +62,7 @@ jobs:
           retention-days: 14
 
       - name: Decode passwordless release keystore
-        if: github.event_name != 'pull_request' && secrets.ANDROID_DEV_KEYSTORE_BASE64 != ''
+        if: github.event_name != 'pull_request' && env.HAS_SIGNING_KEY == 'true'
         env:
           ANDROID_DEV_KEYSTORE_BASE64: ${{ secrets.ANDROID_DEV_KEYSTORE_BASE64 }}
         run: |
@@ -81,11 +81,11 @@ jobs:
           echo "ANDROID_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
 
       - name: Assemble signed release APK
-        if: github.event_name != 'pull_request' && secrets.ANDROID_DEV_KEYSTORE_BASE64 != ''
+        if: github.event_name != 'pull_request' && env.HAS_SIGNING_KEY == 'true'
         run: gradle --no-daemon assembleRelease
 
       - name: Upload signed release APK
-        if: github.event_name != 'pull_request' && secrets.ANDROID_DEV_KEYSTORE_BASE64 != ''
+        if: github.event_name != 'pull_request' && env.HAS_SIGNING_KEY == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: luau-decompiler-release-signed
