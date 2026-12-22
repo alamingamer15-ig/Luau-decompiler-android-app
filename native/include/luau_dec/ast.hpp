@@ -18,17 +18,6 @@ struct TableField;
 using ExprPtr = std::shared_ptr<Expr>;
 using Block = std::vector<Stat>;
 
-struct TableField {
-    enum class Kind { Index, Name, Value } kind = Kind::Value;
-    std::string name;
-    ExprPtr key;
-    ExprPtr value;
-
-    static TableField index_field(ExprPtr k, ExprPtr v) { return TableField{Kind::Index, {}, std::move(k), std::move(v)}; }
-    static TableField name_field(std::string n, ExprPtr v) { return TableField{Kind::Name, std::move(n), {}, std::move(v)}; }
-    static TableField value_field(ExprPtr v) { return TableField{Kind::Value, {}, {}, std::move(v)}; }
-};
-
 enum class BinOp {
     Or,
     And,
@@ -175,6 +164,17 @@ struct Expr {
                std::holds_alternative<ExprFloat>(data) ||
                std::holds_alternative<ExprStr>(data);
     }
+};
+
+struct TableField {
+    enum class Kind { Index, Name, Value } kind = Kind::Value;
+    std::string name;
+    ExprPtr key;
+    ExprPtr value;
+
+    static TableField index_field(ExprPtr k, ExprPtr v) { return TableField{Kind::Index, {}, std::move(k), std::move(v)}; }
+    static TableField name_field(std::string n, ExprPtr v) { return TableField{Kind::Name, std::move(n), {}, std::move(v)}; }
+    static TableField value_field(ExprPtr v) { return TableField{Kind::Value, {}, {}, std::move(v)}; }
 };
 
 struct FuncBody {

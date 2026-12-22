@@ -367,6 +367,36 @@ std::string infer_var_name(
 
     if (!st.opts.rename_variables) return {};
 
+    // Table constructors: e.g. {} -> info1, info2, ...
+    if (std::holds_alternative<ExprTable>(rhs->data)) {
+        const std::string base = "info";
+        size_t& counter = st.base_counters[base];
+        size_t num = counter + 1;
+        while (st.used_names.count(base + std::to_string(num))) {
+            ++num;
+        }
+        counter = num;
+        std::string ident = base + std::to_string(num);
+        st.used_names.insert(ident);
+        return ident;
+    }
+
+    // Non-lookup method calls: e.g. workspace:GetServerTimeNow() -> GetServerTimeNow1
+    if (const auto* m = std::get_if<ExprMethod>(&rhs->data);
+        m && !is_instance_lookup_method(m->method)) {
+        std::string method_base = to_pascal_case(m->method);
+        if (method_base.empty()) return {};
+        size_t& counter = st.base_counters[method_base];
+        size_t num = counter + 1;
+        while (st.used_names.count(method_base + std::to_string(num))) {
+            ++num;
+        }
+        counter = num;
+        std::string ident = method_base + std::to_string(num);
+        st.used_names.insert(ident);
+        return ident;
+    }
+
     ExprChain chain;
     if (!extract_chain_impl(rhs, var_to_path, chain)) return {};
     if (chain.segments.size() < 2) return {};
