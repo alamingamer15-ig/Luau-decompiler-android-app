@@ -344,6 +344,16 @@ struct NamingState {
     }
 };
 
+// Returns a function expression even when the AST wraps it in parentheses.
+const ExprFunc* get_function_expr(const ExprPtr& expr) {
+    if (!expr) return nullptr;
+    if (const auto* fn = std::get_if<ExprFunc>(&expr->data)) return fn;
+    if (const auto* paren = std::get_if<ExprParen>(&expr->data)) {
+        return get_function_expr(paren->inner);
+    }
+    return nullptr;
+}
+
 // Infers a deterministic name for `rhs` when assigned to a generic variable.
 // Optionally populates `out_bound_path` if this variable itself represents an instance (not a property).
 std::string infer_var_name(
@@ -355,7 +365,7 @@ std::string infer_var_name(
     if (!rhs) return {};
 
     // Function naming
-    if (const auto* fn = std::get_if<ExprFunc>(&rhs->data)) {
+    if (const auto* fn = get_function_expr(rhs)) {
         if (!st.opts.rename_functions) return {};
         if (fn->body && !fn->body->debug_name.empty() &&
             is_valid_luau_ident(fn->body->debug_name) &&
@@ -618,9 +628,29 @@ void name_block(
         }
 
         if (auto* as = std::get_if<StatAssign>(&s.data)) {
+            // Decompiled global/named function declarations can arrive as
+            // `vN = function(...)` assignments rather than StatLocal nodes.
+            // Give those functions the same stable function_N names.
+            if (as->lhs.size() == 1 && as->rhs.size() == 1) {
+                auto* lhs_name = as->lhs[0]
+                    ? std::get_if<ExprName>(&as->lhs[0]->data)
+                    : nullptr;
+                if (lhs_name && is_generic_var_name(lhs_name->name) &&
+                    get_function_expr(as->rhs[0]) && st.opts.rename_functions) {
+                    const std::string old_name = lhs_name->name;
+                    std::string ignored_bound_path;
+                    std::string new_name = infer_var_name(
+                        st, as->rhs[0], var_to_path, ignored_bound_path);
+                    if (!new_name.empty()) {
+                        active_renames[old_name] = new_name;
+                        var_to_path.erase(old_name);
+                    }
+                }
+            }
+
             for (auto& e : as->lhs) apply_rename_expr(e, active_renames);
             for (auto& e : as->rhs) {
-                if (auto* fn = std::get_if<ExprFunc>(&e->data); fn && fn->body) {
+                if (const auto* fn = get_function_expr(e); fn && fn->body) {
                     auto inner_renames = filter_shadowed(active_renames, fn->body);
                     auto inner_paths = filter_shadowed(var_to_path, fn->body);
                     name_block(fn->body->body, st, inner_renames, inner_paths);
