@@ -406,13 +406,13 @@ struct DecompContext {
         uint32_t next_idx = max_r + 1;
         for (uint32_t r = 0; r <= max_r; ++r) {
             if (reg_names_cache.count(static_cast<Reg>(r))) continue;
-            std::string cand = "v" + std::to_string(r);
+            std::string cand = "variable" + std::to_string(r);
             if (!forbidden.count(cand)) {
                 reg_names_cache[static_cast<Reg>(r)] = cand;
                 forbidden.insert(cand);
             } else {
-                while (forbidden.count("v" + std::to_string(next_idx))) ++next_idx;
-                cand = "v" + std::to_string(next_idx++);
+                while (forbidden.count("variable" + std::to_string(next_idx))) ++next_idx;
+                cand = "variable" + std::to_string(next_idx++);
                 reg_names_cache[static_cast<Reg>(r)] = cand;
                 forbidden.insert(cand);
             }
@@ -426,7 +426,7 @@ struct DecompContext {
         auto it = debug_names.find(r);
         if (it != debug_names.end() && is_lua_ident(it->second)) return it->second;
         if (r < proto.numparams) return "a" + std::to_string(r + 1);
-        return "v" + std::to_string(r);
+        return "variable" + std::to_string(r);
     }
 
     ExprPtr reg_expr(Reg r) const {
@@ -813,7 +813,17 @@ void fold_block_temps(LiftedBlock& lb) {
         auto* asgn = std::get_if<StatAssign>(&s[i].data);
         if (!asgn || asgn->lhs.size() != 1 || asgn->rhs.size() != 1) { ++i; continue; }
         auto* lname = std::get_if<ExprName>(&asgn->lhs[0]->data);
-        if (!lname || lname->name.size() < 2 || lname->name[0] != 'v') { ++i; continue; }
+        auto is_temp_var = [](const std::string& nm) {
+            size_t start = 0;
+            if (nm.size() >= 9 && nm.compare(0, 8, "variable") == 0) start = 8;
+            else if (nm.size() >= 2 && nm[0] == 'v') start = 1;
+            else return false;
+            for (size_t k = start; k < nm.size(); ++k) {
+                if (!std::isdigit(static_cast<unsigned char>(nm[k]))) return false;
+            }
+            return true;
+        };
+        if (!lname || !is_temp_var(lname->name)) { ++i; continue; }
         if (!is_simple_foldable(*asgn->rhs[0])) { ++i; continue; }
 
         bool folded = false;
@@ -896,7 +906,7 @@ void fold_block_temps(LiftedBlock& lb) {
                 folded = true;
             }
         }
-        if (!folded) ++i;
+        if (folded) { if (i > 0) --i; } else { ++i; }
     }
 }
 
@@ -1781,50 +1791,94 @@ void fold_call_temps(Block& blk) {
         return same_name_expr(a->lhs[0], a->rhs[0]);
     }), blk.end());
 
+    auto is_used_after = [&](size_t start_idx, const std::string& vname) -> bool {
+        for (size_t k = start_idx; k < blk.size(); ++k) {
+            bool found_read = false;
+            bool found_redef = false;
+            std::visit([&](const auto& n) {
+                using T = std::decay_t<decltype(n)>;
+                if constexpr (std::is_same_v<T, StatAssign>) {
+                    for (const auto& r : n.rhs) {
+                        if (count_name_in_expr(r, vname) > 0) found_read = true;
+                    }
+                    for (const auto& l : n.lhs) {
+                        if (const auto* ix = std::get_if<ExprIndex>(&l->data)) {
+                            if (count_name_in_expr(ix->table, vname) > 0 ||
+                                count_name_in_expr(ix->key, vname) > 0) found_read = true;
+                        }
+                    }
+                    if (!found_read) {
+                        for (const auto& l : n.lhs) {
+                            if (const auto* ln = std::get_if<ExprName>(&l->data); ln && ln->name == vname) {
+                                found_redef = true;
+                            }
+                        }
+                    }
+                } else if constexpr (std::is_same_v<T, StatCall>) {
+                    if (count_name_in_expr(n.expr, vname) > 0) found_read = true;
+                } else if constexpr (std::is_same_v<T, StatReturn>) {
+                    for (const auto& v : n.values) {
+                        if (count_name_in_expr(v, vname) > 0) found_read = true;
+                    }
+                } else {
+                    // Conservative for control-flow statements / closures / loops.
+                    found_read = true;
+                }
+            }, blk[k].data);
+            if (found_read) return true;
+            if (found_redef) return false;
+        }
+        return false;
+    };
+
+    auto try_fold_into_expr = [&](ExprPtr& target, const ExprPtr& lhs_expr, const ExprPtr& rhs_expr, const std::string& vname) -> bool {
+        if (!target) return false;
+        if (auto* m = std::get_if<ExprMethod>(&target->data)) {
+            if (same_name_expr(m->obj, lhs_expr)) {
+                for (const auto& arg : m->args) {
+                    if (count_name_in_expr(arg, vname) > 0) return false;
+                }
+                m->obj = rhs_expr;
+                return true;
+            }
+        } else if (auto* c = std::get_if<ExprCall>(&target->data)) {
+            if (same_name_expr(c->func, lhs_expr)) {
+                for (const auto& arg : c->args) {
+                    if (count_name_in_expr(arg, vname) > 0) return false;
+                }
+                c->func = rhs_expr;
+                return true;
+            }
+        } else if (auto* ix = std::get_if<ExprIndex>(&target->data)) {
+            if (same_name_expr(ix->table, lhs_expr) && count_name_in_expr(ix->key, vname) == 0) {
+                ix->table = rhs_expr;
+                return true;
+            }
+        }
+        return false;
+    };
+
     size_t i = 0;
     while (i + 1 < blk.size()) {
         auto* prev = std::get_if<StatAssign>(&blk[i].data);
-        auto* next = std::get_if<StatAssign>(&blk[i + 1].data);
-        if (!prev || !next) { ++i; continue; }
-        if (prev->lhs.size() != 1 || prev->rhs.size() != 1) { ++i; continue; }
-        if (next->lhs.size() != 1 || next->rhs.size() != 1) { ++i; continue; }
-
+        if (!prev || prev->lhs.size() != 1 || prev->rhs.size() != 1) { ++i; continue; }
         auto* pn = std::get_if<ExprName>(&prev->lhs[0]->data);
-        auto* nn = std::get_if<ExprName>(&next->lhs[0]->data);
-        if (!pn || !nn || pn->name != nn->name) { ++i; continue; }
-        if (!is_safe_call_base(prev->rhs[0])) { ++i; continue; }
-
+        if (!pn || !is_safe_call_base(prev->rhs[0])) { ++i; continue; }
         const std::string& vname = pn->name;
-        ExprPtr& nrhs = next->rhs[0];
-        if (!nrhs) { ++i; continue; }
 
         bool folded = false;
-        if (auto* m = std::get_if<ExprMethod>(&nrhs->data)) {
-            if (same_name_expr(m->obj, prev->lhs[0])) {
-                bool in_args = false;
-                for (const auto& arg : m->args) {
-                    if (count_name_in_expr(arg, vname) > 0) { in_args = true; break; }
-                }
-                if (!in_args) {
-                    m->obj = prev->rhs[0];
-                    folded = true;
+        if (auto* next = std::get_if<StatAssign>(&blk[i + 1].data)) {
+            if (next->lhs.size() == 1 && next->rhs.size() == 1) {
+                auto* nn = std::get_if<ExprName>(&next->lhs[0]->data);
+                bool same_var = (nn && nn->name == vname);
+                bool can_fold_cross = (!same_var && !is_used_after(i + 2, vname));
+                if (same_var || can_fold_cross) {
+                    folded = try_fold_into_expr(next->rhs[0], prev->lhs[0], prev->rhs[0], vname);
                 }
             }
-        } else if (auto* c = std::get_if<ExprCall>(&nrhs->data)) {
-            if (same_name_expr(c->func, prev->lhs[0])) {
-                bool in_args = false;
-                for (const auto& arg : c->args) {
-                    if (count_name_in_expr(arg, vname) > 0) { in_args = true; break; }
-                }
-                if (!in_args) {
-                    c->func = prev->rhs[0];
-                    folded = true;
-                }
-            }
-        } else if (auto* ix = std::get_if<ExprIndex>(&nrhs->data)) {
-            if (same_name_expr(ix->table, prev->lhs[0]) && count_name_in_expr(ix->key, vname) == 0) {
-                ix->table = prev->rhs[0];
-                folded = true;
+        } else if (auto* call = std::get_if<StatCall>(&blk[i + 1].data)) {
+            if (!is_used_after(i + 2, vname)) {
+                folded = try_fold_into_expr(call->expr, prev->lhs[0], prev->rhs[0], vname);
             }
         }
 

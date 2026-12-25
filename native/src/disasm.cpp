@@ -104,6 +104,12 @@ void disassemble_luau(const Proto& f, const std::string& name, std::ostream& out
 
         std::ostringstream note;
         switch (op) {
+            case 0: // NOP
+                note << "nop";
+                break;
+            case 1: // BREAK
+                note << "break";
+                break;
             case 2: // LOADNIL
                 note << "R" << a << " := nil";
                 break;
@@ -131,6 +137,9 @@ void disassemble_luau(const Proto& f, const std::string& name, std::ostream& out
                 break;
             case 10: // SETUPVAL
                 note << "U" << b << " := R" << a;
+                break;
+            case 11: // CLOSEUPVALS
+                note << "close R" << a << "..";
                 break;
             case 12: { // GETIMPORT
                 uint32_t count = (aux >> 30);
@@ -223,11 +232,20 @@ void disassemble_luau(const Proto& f, const std::string& name, std::ostream& out
             case 59: case 61: case 76:
                 note << "goto " << target;
                 break;
+            case 62: // NATIVECALL
+                note << "nativecall";
+                break;
             case 63: // GETVARARGS
                 note << "R" << a << " .. := ...";
                 break;
             case 64: // DUPCLOSURE
                 note << "R" << a << " := closure(" << fmt_k(f, static_cast<uint16_t>(d)) << ")";
+                break;
+            case 65: // PREPVARARGS
+                note << "prepvarargs " << a;
+                break;
+            case 66: // LOADKX
+                note << "R" << a << " := " << fmt_k(f, aux);
                 break;
             case 67: // JUMPX
                 note << "goto " << (static_cast<int64_t>(pc) + 1 + (static_cast<int32_t>(ins) >> 8));
@@ -269,8 +287,51 @@ void disassemble_luau(const Proto& f, const std::string& name, std::ostream& out
                 note << "fastcall " << luau_builtin_name(a) << "(R" << b << ", " << fmt_k(f, aux)
                      << "); else goto " << (pc + 2 + c);
                 break;
+            case 69: // COVERAGE
+                note << "coverage " << (static_cast<int32_t>(ins) >> 8);
+                break;
+            case 83: // GETUDATAKS
+                note << "R" << a << " := R" << b << "[" << fmt_k(f, aux & 0xFFFFu) << "] (udata slot " << (aux >> 16) << ")";
+                break;
+            case 84: // SETUDATAKS
+                note << "R" << b << "[" << fmt_k(f, aux & 0xFFFFu) << "] := R" << a << " (udata slot " << (aux >> 16) << ")";
+                break;
+            case 85: // NAMECALLUDATA
+                note << "R" << (a + 1) << " := R" << b << "; R" << a << " := R" << b
+                     << "[" << fmt_k(f, aux & 0xFFFFu) << "] (udata slot " << (aux >> 16) << ")";
+                break;
+            case 86: // NEWCLASSMEMBER
+                note << "class R" << a << " member " << fmt_k(f, aux) << " (vis=" << b << ", val=R" << c << ")";
+                break;
+            case 87: // CALLFB
+                note << "R" << a << "(" << (b == 0 ? std::string("...") : std::to_string(b - 1))
+                     << " args, " << (c == 0 ? std::string("all") : std::to_string(static_cast<int>(c) - 1))
+                     << " results) [fb " << aux << "]";
+                break;
+            case 88: // CMPPROTO
+                note << "if proto(R" << a << ") ~= P" << aux << " then goto " << target;
+                break;
             case 89: // FASTPCALL
-                note << "fastpcall (v14) R" << a;
+                note << "fastpcall " << a << "; else goto " << (pc + 1 + c);
+                break;
+            case 90: // NEWCLASS
+                note << "R" << a << " := newclass(super="
+                     << (b == 0xFFu ? std::string("none") : ("R" + std::to_string(b)))
+                     << ", flags=" << c << ", shape=" << fmt_k(f, aux) << ")";
+                break;
+            case 91: // CONSTRUCT
+                note << "R" << a << " := construct(R" << b << ", n=" << c << ", fb=" << aux << ")";
+                break;
+            case 92: // FINCONSTRUCT
+                note << "finconstruct R" << a << "; else goto " << (pc + 1 + c);
+                break;
+            case 93: // GETPRIVATEFIELD
+                note << "R" << a << " := R" << b << "." << fmt_k(f, aux & 0xFFFFFFu)
+                     << ((aux >> 31) != 0 ? " [static]" : "");
+                break;
+            case 94: // SETPRIVATEFIELD
+                note << "R" << b << "." << fmt_k(f, aux & 0xFFFFFFu) << " := R" << a
+                     << ((aux >> 31) != 0 ? " [static]" : "");
                 break;
             default:
                 break;

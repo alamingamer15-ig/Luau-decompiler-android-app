@@ -244,12 +244,34 @@ void write_stat(const Stat& s, size_t indent, std::string& out) {
     std::visit([&](const auto& node) {
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, StatAssign>) {
+            if (node.lhs.size() == 1 && node.rhs.size() == 1 &&
+                node.lhs[0] && node.rhs[0] &&
+                std::holds_alternative<ExprName>(node.lhs[0]->data) &&
+                std::holds_alternative<ExprFunc>(node.rhs[0]->data)) {
+                const auto& fn = std::get<ExprFunc>(node.rhs[0]->data);
+                if (fn.body) {
+                    out += ind + "function " + std::get<ExprName>(node.lhs[0]->data).name;
+                    write_func_body(*fn.body, indent, out);
+                    out.push_back('\n');
+                    return;
+                }
+            }
             out += ind;
             write_expr_list(node.lhs, indent, out);
             out += " = ";
             write_expr_list(node.rhs, indent, out);
             out.push_back('\n');
         } else if constexpr (std::is_same_v<T, StatLocal>) {
+            if (node.names.size() == 1 && node.values.size() == 1 &&
+                node.values[0] && std::holds_alternative<ExprFunc>(node.values[0]->data)) {
+                const auto& fn = std::get<ExprFunc>(node.values[0]->data);
+                if (fn.body) {
+                    out += ind + "local function " + node.names[0];
+                    write_func_body(*fn.body, indent, out);
+                    out.push_back('\n');
+                    return;
+                }
+            }
             out += ind + "local ";
             for (size_t i = 0; i < node.names.size(); ++i) {
                 if (i > 0) out += ", ";

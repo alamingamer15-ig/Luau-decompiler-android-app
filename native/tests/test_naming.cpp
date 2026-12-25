@@ -132,11 +132,11 @@ int main() {
 
         apply_semantic_naming(b);
         std::string out = print_block(b, 0);
-        expect_contains(out, "local initialize = function()", "known_func_name");
-        expect_contains(out, "local function_1 = function()", "nested_func_name");
+        expect_contains(out, "local function initialize()", "known_func_name");
+        expect_contains(out, "local function function_1()", "nested_func_name");
         expect_contains(out, "function_1()", "nested_func_ref");
-        expect_contains(out, "local function_2 = function()", "anon_func_1");
-        expect_contains(out, "local function_3 = function()", "anon_func_2");
+        expect_contains(out, "local function function_2()", "anon_func_1");
+        expect_contains(out, "local function function_3()", "anon_func_2");
         expect_contains(out, "initialize()", "known_func_ref");
         expect_contains(out, "function_2()", "anon_func_1_ref");
         expect_contains(out, "function_3()", "anon_func_2_ref");

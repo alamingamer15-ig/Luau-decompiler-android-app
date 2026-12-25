@@ -80,8 +80,15 @@ constexpr uint32_t OP_IDIVK = 82;
 constexpr uint32_t OP_GETUDATAKS = 83;
 constexpr uint32_t OP_SETUDATAKS = 84;
 constexpr uint32_t OP_NAMECALLUDATA = 85;
+constexpr uint32_t OP_NEWCLASSMEMBER = 86;
 constexpr uint32_t OP_CALLFB = 87;
+constexpr uint32_t OP_CMPPROTO = 88;
 constexpr uint32_t OP_FASTPCALL = 89;
+constexpr uint32_t OP_NEWCLASS = 90;
+constexpr uint32_t OP_CONSTRUCT = 91;
+constexpr uint32_t OP_FINCONSTRUCT = 92;
+constexpr uint32_t OP_GETPRIVATEFIELD = 93;
+constexpr uint32_t OP_SETPRIVATEFIELD = 94;
 
 constexpr size_t INVALID_PC = std::numeric_limits<size_t>::max();
 
@@ -277,9 +284,20 @@ Decoded decode_luau_ir(const Proto& proto) {
             continue;
         } else if (op == OP_GETVARARGS) {
             ins[pc] = InsVarArg{a, opt_count(b)};
+        } else if (op == OP_NEWCLASS) {
+            ins[pc] = InsNewTable{a};
+        } else if (op == OP_NEWCLASSMEMBER) {
+            ins[pc] = InsSetTable{a, Rk::k(aux), Rk::reg(static_cast<Reg>(c))};
+        } else if (op == OP_CONSTRUCT) {
+            ins[pc] = InsMove{a, static_cast<Reg>(b)};
+        } else if (op == OP_GETPRIVATEFIELD) {
+            ins[pc] = InsGetTable{a, static_cast<Reg>(b), Rk::k(aux & 0xFFFFFFu)};
+        } else if (op == OP_SETPRIVATEFIELD) {
+            ins[pc] = InsSetTable{static_cast<Reg>(b), Rk::k(aux & 0xFFFFFFu), Rk::reg(a)};
         } else if (op == OP_NOP || op == OP_BREAK || op == OP_NATIVECALL || op == OP_PREPVARARGS ||
                    op == OP_COVERAGE || op == OP_CAPTURE || op == OP_FASTCALL || op == OP_FASTCALL1 ||
-                   op == OP_FASTCALL2 || op == OP_FASTCALL2K || op == OP_FASTCALL3 || op == OP_FASTPCALL) {
+                   op == OP_FASTCALL2 || op == OP_FASTCALL2K || op == OP_FASTCALL3 || op == OP_FASTPCALL ||
+                   op == OP_CMPPROTO || op == OP_FINCONSTRUCT) {
             ins[pc] = InsData{};
             data[pc] = true;
         } else {

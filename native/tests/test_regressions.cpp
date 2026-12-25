@@ -1,4 +1,6 @@
 #include "luau_dec/decompiler.hpp"
+#include "luau_dec/disasm.hpp"
+#include "luau_dec/parser.hpp"
 #include "luau_dec/ir.hpp"
 #include "luau_dec/naming.hpp"
 #include "luau_dec/printer.hpp"
@@ -162,7 +164,7 @@ void test_child_register_vs_upvalue_collision() {
     Block b = decompile_to_block(parent);
     std::string out = print_block(b);
     // Child must declare its own local (not overwrite v1).
-    assert(out.find("v1 = 42") == std::string::npos && "Child local R1 must NOT overwrite captured upvalue v1");
+    assert(out.find("variable1 = 42") == std::string::npos && "Child local R1 must NOT overwrite captured upvalue variable1");
     assert(out.find("42") != std::string::npos && "Child constant 42 must remain");
 }
 
@@ -182,6 +184,127 @@ void test_multi_return_call() {
     assert(out.find("return") != std::string::npos);
 }
 
+// 6. All 95 opcodes (0..94) have mnemonics, disassemble with notes, and decode without InsUnknown.
+void test_all_95_opcodes_supported() {
+    for (uint32_t op = 0; op < 95; ++op) {
+        std::string name = luau_op_name(op);
+        assert(!name.empty() && name != "?" && "Every opcode 0..94 must have a mnemonic");
+
+        Proto p;
+        p.maxstacksize = 8;
+        p.numparams = 2;
+        p.constants.push_back(str_const("field"));
+        p.constants.push_back(str_const("method"));
+        p.constants.push_back(str_const("member"));
+        p.code.push_back(ins_abc(static_cast<uint8_t>(op), 0, 1, 2));
+        if (luau_has_aux(op)) {
+            p.code.push_back(0);
+        }
+
+        // Disassembly must succeed and emit a non-empty comment note after '; '.
+        std::string dis = disassemble_luau_str(p, "test", false);
+        auto semi = dis.find("; ", dis.find("[-]:"));
+        assert(semi != std::string::npos);
+        assert(semi + 2 < dis.size() && dis[semi + 2] != '\n' && "Opcode disassembly must include a note");
+
+        // IR decoding must never produce InsUnknown for any opcode 0..94.
+        Decoded dec = decode_luau_ir(p);
+        assert(!std::holds_alternative<InsUnknown>(dec.ins[0]) && "No opcode 0..94 should decode to InsUnknown");
+    }
+}
+
+// 7. Class & private field opcodes (86, 90, 91, 92, 93, 94) lift cleanly.
+void test_class_and_private_field_opcodes() {
+    Proto p;
+    p.maxstacksize = 4;
+    p.numparams = 1;
+    p.constants.push_back(str_const("MyShape"));  // K0
+    p.constants.push_back(str_const("greet"));    // K1
+    p.constants.push_back(str_const("_secret"));  // K2
+    // NEWCLASS R1 super=0xFF flags=0 [shape=K0]
+    p.code.push_back(ins_abc(90, 1, 0xFF, 0));
+    p.code.push_back(0);
+    // NEWCLASSMEMBER R1 vis=0 val=R0 [member=K1]
+    p.code.push_back(ins_abc(86, 1, 0, 0));
+    p.code.push_back(1);
+    // SETPRIVATEFIELD val=R0 obj=R1 [field=K2]
+    p.code.push_back(ins_abc(94, 0, 1, 0));
+    p.code.push_back(2);
+    // GETPRIVATEFIELD dst=R2 obj=R1 [field=K2]
+    p.code.push_back(ins_abc(93, 2, 1, 0));
+    p.code.push_back(2);
+    // RETURN R2 2
+    p.code.push_back(ins_abc(22, 2, 2, 0));
+
+    Block b = decompile_to_block(p);
+    std::string out = print_block(b);
+    assert(out.find("greet") != std::string::npos && "NEWCLASSMEMBER name must appear");
+    assert(out.find("_secret") != std::string::npos && "GET/SETPRIVATEFIELD name must appear");
+}
+
+// 8. Default unknown variables use variable[N] and functions print as `function name()`.
+void test_variable_naming_and_function_syntax() {
+    Proto child;
+    child.maxstacksize = 2;
+    child.numparams = 0;
+    child.code.push_back(ins_ad(4, 0, 123));     // LOADN R0 123
+    child.code.push_back(ins_abc(22, 0, 2, 0));  // RETURN R0 2
+
+    Proto p;
+    p.maxstacksize = 4;
+    p.numparams = 0;
+    p.p.push_back(child);
+    p.code.push_back(ins_ad(4, 0, 7));           // LOADN R0 7
+    p.code.push_back(ins_ad(19, 1, 0));          // NEWCLOSURE R1 0
+    p.code.push_back(ins_abc(21, 1, 1, 2));      // CALL R1 0 -> 1
+    p.code.push_back(ins_abc(22, 0, 3, 0));      // RETURN R0, R1
+
+    Block b = decompile_to_block(p);
+    std::string out = print_block(b);
+    assert(out.find("variable0") != std::string::npos && "Unknown variable must use variableN naming");
+    assert(out.find("local v0") == std::string::npos && "Must not emit old vN naming");
+    assert(out.find("function function_1()") != std::string::npos && "Function must print as `function function_1()`");
+}
+
+// 9. Service call chain folds into game:GetService("StarterGui"):SetCore("SetCoreGuiEnabled", false).
+void test_service_chain_folding() {
+    Proto p;
+    p.maxstacksize = 5;
+    p.numparams = 0;
+    p.constants.push_back(str_const("game"));              // K0
+    p.constants.push_back(import_const(0x40000000u));      // K1 = game
+    p.constants.push_back(str_const("GetService"));        // K2
+    p.constants.push_back(str_const("StarterGui"));        // K3
+    p.constants.push_back(str_const("SetCore"));           // K4
+    p.constants.push_back(str_const("SetCoreGuiEnabled")); // K5
+    // GETIMPORT R0 K1 (game)
+    p.code.push_back(ins_ad(12, 0, 1));
+    p.code.push_back(0x40000000u);
+    // LOADK R2 K3 ("StarterGui")
+    p.code.push_back(ins_ad(5, 2, 3));
+    // NAMECALL R0 R0 K2 (GetService)
+    p.code.push_back(ins_abc(20, 0, 0, 0));
+    p.code.push_back(2);
+    // CALL R0 3 2 -> R0
+    p.code.push_back(ins_abc(21, 0, 3, 2));
+    // LOADK R2 K5 ("SetCoreGuiEnabled")
+    p.code.push_back(ins_ad(5, 2, 5));
+    // LOADB R3 false
+    p.code.push_back(ins_abc(3, 3, 0, 0));
+    // NAMECALL R0 R0 K4 (SetCore)
+    p.code.push_back(ins_abc(20, 0, 0, 0));
+    p.code.push_back(4);
+    // CALL R0 4 1 (0 results)
+    p.code.push_back(ins_abc(21, 0, 4, 1));
+    // RETURN R0 1
+    p.code.push_back(ins_abc(22, 0, 1, 0));
+
+    Block b = decompile_to_block(p);
+    std::string out = print_block(b);
+    assert(out.find("game:GetService(\"StarterGui\"):SetCore(\"SetCoreGuiEnabled\", false)") != std::string::npos &&
+           "Service call chain must fold cleanly into a single chained expression");
+}
+
 } // namespace
 
 int main() {
@@ -190,6 +313,10 @@ int main() {
     test_nested_local_shadowing_in_naming();
     test_child_register_vs_upvalue_collision();
     test_multi_return_call();
-    std::cout << "All 5 reconstruction regression tests passed!\n";
+    test_all_95_opcodes_supported();
+    test_class_and_private_field_opcodes();
+    test_variable_naming_and_function_syntax();
+    test_service_chain_folding();
+    std::cout << "All 9 reconstruction, opcode & formatting regression tests passed!\n";
     return 0;
 }
